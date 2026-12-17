@@ -1203,6 +1203,7 @@ properties:
           - enum:
               - oneplus,erhai
               - qcom,sm8750-mtp
+              - xiaomi,bixi
               - qcom,sm8750-qrd
           - const: qcom,sm8750
 
