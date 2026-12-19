@@ -30,7 +30,7 @@
 		#size-cells = <2>;
 		ranges;
 
-		bootargs = "rdinit=/init console=tty0 panic=10 loglevel=7 log_buf_len=2M bootconfig mem_sleep_default=s2idle";
+		bootargs = "rdinit=/init console=tty0 panic=10 loglevel=7 ignore_loglevel log_buf_len=2M bootconfig mem_sleep_default=s2idle";
 
 		/*
 		 * Stock bootloader shares qcom,sun-mtp / qcom,sunp-mtp compatible.
@@ -44,6 +44,31 @@
 					 "msm_drm.dsi_display0=qcom,mdss_dsi_o8_42_02_0a_prim_dsc_cmd:";
 			keep-initrd;
 			keep-bootargs = "androidboot.slot_suffix=";
+		};
+
+		/* Diagnostic: keep bootloader splash alive and let simpledrm print console */
+		framebuffer: framebuffer@fc800000 {
+			compatible = "simple-framebuffer";
+			reg = <0x0 0xfc800000 0x0 (1224 * 2912 * 4)>;
+			width = <1224>;
+			height = <2912>;
+			stride = <(1224 * 4)>;
+			format = "a8r8g8b8";
+			clocks = <&gcc GCC_DISP_HF_AXI_CLK>,
+				 <&dispcc DISP_CC_MDSS_AHB_CLK>,
+				 <&dispcc DISP_CC_MDSS_MDP_CLK>,
+				 <&dispcc DISP_CC_MDSS_VSYNC_CLK>,
+				 <&dispcc DISP_CC_MDSS_ESC0_CLK>,
+				 <&dispcc DISP_CC_MDSS_BYTE0_CLK>,
+				 <&dispcc DISP_CC_MDSS_BYTE0_INTF_CLK>,
+				 <&dispcc DISP_CC_MDSS_PCLK0_CLK>,
+				 <&dispcc DISP_CC_MDSS_ESC1_CLK>,
+				 <&dispcc DISP_CC_MDSS_BYTE1_CLK>,
+				 <&dispcc DISP_CC_MDSS_BYTE1_INTF_CLK>,
+				 <&dispcc DISP_CC_MDSS_PCLK1_CLK>;
+			power-domains = <&dispcc MDSS_GDSC>,
+					<&dispcc MDSS_INT2_GDSC>;
+			required-opps = <&rpmhpd_opp_nom_l1>, <&rpmhpd_opp_nom_l1>;
 		};
 	};
 
@@ -132,7 +157,8 @@
 		ramoops@a3500000 {
 			compatible = "ramoops";
 			reg = <0x0 0xa3500000 0x0 0x400000>;
-			console-size = <0x200000>;
+			record-size = <0x20000>;
+			console-size = <0x1e0000>;
 			pmsg-size = <0x200000>;
 			no-map;
 		};
@@ -140,7 +166,6 @@
 		/* Bootloader splash framebuffer (stock splash_region). */
 		cont_splash_mem: cont-splash@fc800000 {
 			reg = <0x0 0xfc800000 0x0 0x2b00000>;
-			iommu-addresses = <&mdss 0x0 0xfc800000 0x0 0x2b00000>;
 			no-map;
 		};
 	};
@@ -1150,6 +1175,7 @@
 	phys = <&usb_hsphy>;
 	phy-names = "usb2-phy";
 	maximum-speed = "high-speed";
+	dr_mode = "peripheral";
 
 	status = "okay";
 };
@@ -1166,3 +1192,28 @@
 
 	status = "okay";
 };
+
+/* Diagnostic overrides (bixi-diag): isolate core boot + simple-framebuffer + USB gadget */
+&mdss { status = "disabled"; };
+&mdss_dsi0 { status = "disabled"; };
+&mdss_dsi0_phy { status = "disabled"; };
+&mdss_dsi1 { status = "disabled"; };
+&mdss_dsi1_phy { status = "disabled"; };
+&gpu { status = "disabled"; };
+&iris { status = "disabled"; };
+&lpass_vamacro { status = "disabled"; };
+&remoteproc_adsp { status = "disabled"; };
+&remoteproc_cdsp { status = "disabled"; };
+&remoteproc_soccp { status = "disabled"; };
+&pcie0 { status = "disabled"; };
+&pcie0_phy { status = "disabled"; };
+&spi2 { status = "disabled"; };
+&spi10 { status = "disabled"; };
+&i2c5 { status = "disabled"; };
+&i2c6 { status = "disabled"; };
+&i2c_master_hub_0 { status = "disabled"; };
+&i2c_hub_0 { status = "disabled"; };
+&pmih0108_haptics { status = "disabled"; };
+&gpi_dma1 { status = "disabled"; };
+&gpi_dma2 { status = "disabled"; };
+/ { /delete-node/ sound; };
