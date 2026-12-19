@@ -30,7 +30,7 @@
 		#size-cells = <2>;
 		ranges;
 
-		bootargs = "rdinit=/init console=tty0 panic=10 loglevel=7 log_buf_len=2M bootconfig mem_sleep_default=s2idle";
+		bootargs = "rdinit=/init console=tty0 panic=10 loglevel=7 log_buf_len=2M bootconfig mem_sleep_default=s2idle clk_ignore_unused pd_ignore_unused";
 
 		/*
 		 * Stock bootloader shares qcom,sun-mtp / qcom,sunp-mtp compatible.
@@ -129,6 +129,21 @@
 	};
 
 	reserved-memory {
+		dump-display@81cf4000 {
+			reg = <0x0 0x81cf4000 0x0 0x800>;
+			no-map;
+		};
+
+		lost-reg@9b09c000 {
+			reg = <0x0 0x9b09c000 0x0 0x4000>;
+			no-map;
+		};
+
+		lost-reg@9eb80000 {
+			reg = <0x0 0x9eb80000 0x0 0x80000>;
+			no-map;
+		};
+
 		ramoops@a3500000 {
 			compatible = "ramoops";
 			reg = <0x0 0xa3500000 0x0 0x400000>;
@@ -319,15 +334,15 @@
 
 		vreg_l8b_3p0: ldo8 {
 			regulator-name = "vreg_l8b_3p0";
-			regulator-min-microvolt = <1800000>;
+			regulator-min-microvolt = <3000000>;
 			regulator-max-microvolt = <3000000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
 
 		vreg_l11b_1p1: ldo11 {
 			regulator-name = "vreg_l11b_1p1";
-			regulator-min-microvolt = <1064000>;
-			regulator-max-microvolt = <1100000>;
+			regulator-min-microvolt = <1096000>;
+			regulator-max-microvolt = <1104000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
 
@@ -347,8 +362,8 @@
 
 		vreg_l14b_3p3: ldo14 {
 			regulator-name = "vreg_l14b_3p3";
-			regulator-min-microvolt = <3300000>;
-			regulator-max-microvolt = <3300000>;
+			regulator-min-microvolt = <3296000>;
+			regulator-max-microvolt = <3304000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
 
@@ -434,7 +449,7 @@
 
 		vreg_l2g_1p8: ldo2 {
 			regulator-name = "vreg_l2g_1p8";
-			regulator-min-microvolt = <1200000>;
+			regulator-min-microvolt = <1800000>;
 			regulator-max-microvolt = <1800000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
@@ -603,6 +618,18 @@
 		bias-disable;
 		power-source = <1>;
 	};
+};
+
+/delete-node/ &cpusys_vm_mem;
+
+&gunyah_hyp_mem {
+	/* Stock gunyah_hyp_region spans 18 MiB (0x80000000..0x81200000). */
+	reg = <0x0 0x80000000 0x0 0x1200000>;
+};
+
+&xbl_ramdump_mem {
+	/* Stock xbl_ramdump_region spans 2 MiB (0xb8000000..0xb8200000). */
+	reg = <0x0 0xb8000000 0x0 0x200000>;
 };
 
 &adspslpi_mem {
@@ -1150,6 +1177,7 @@
 	phys = <&usb_hsphy>;
 	phy-names = "usb2-phy";
 	maximum-speed = "high-speed";
+	qcom,select-utmi-as-pipe-clk;
 
 	status = "okay";
 };
