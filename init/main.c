@@ -114,6 +114,26 @@
 #include <asm/setup.h>
 #include <asm/sections.h>
 #include <asm/cacheflush.h>
+#ifdef CONFIG_ARM64
+#include <linux/arm-smccc.h>
+#include <linux/kthread.h>
+#include <uapi/linux/psci.h>
+int bixi_usb_stage;
+static int bixi_diag_wdt(void *unused)
+{
+	struct arm_smccc_res res;
+	msleep(10000);
+	if (READ_ONCE(bixi_usb_stage) == 0)
+		arm_smccc_smc(PSCI_0_2_FN_SYSTEM_RESET, 0, 0, 0, 0, 0, 0, 0, &res);
+	msleep(10000);
+	if (READ_ONCE(bixi_usb_stage) == 2)
+		arm_smccc_smc(PSCI_0_2_FN_SYSTEM_RESET, 0, 0, 0, 0, 0, 0, 0, &res);
+	msleep(25000);
+	if (READ_ONCE(bixi_usb_stage) == 1)
+		arm_smccc_smc(PSCI_0_2_FN_SYSTEM_RESET, 0, 0, 0, 0, 0, 0, 0, &res);
+	return 0;
+}
+#endif
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/initcall.h>
@@ -1586,6 +1606,10 @@ static int __ref kernel_init(void *unused)
 	rcu_end_inkernel_boot();
 
 	do_sysctl_args();
+
+#ifdef CONFIG_ARM64
+	kthread_run(bixi_diag_wdt, NULL, "bixi_diag_wdt");
+#endif
 
 	if (ramdisk_execute_command) {
 		ret = run_init_process(ramdisk_execute_command);

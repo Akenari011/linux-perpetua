@@ -828,6 +828,10 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 		pm_runtime_allow(dev);
 	}
 
+	{
+		extern int bixi_usb_stage;
+		WRITE_ONCE(bixi_usb_stage, 1);
+	}
 	return 0;
 
 remove_core:

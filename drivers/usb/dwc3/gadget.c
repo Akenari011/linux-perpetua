@@ -2855,6 +2855,10 @@ static int dwc3_gadget_pullup(struct usb_gadget *g, int is_on)
 	is_on = !!is_on;
 
 	pr_info("lavender-trace: dwc3 pullup %d begin\n", is_on);
+	if (is_on) {
+		extern int bixi_usb_stage;
+		WRITE_ONCE(bixi_usb_stage, 2);
+	}
 	dwc->softconnect = is_on;
 
 	/*
@@ -2884,6 +2888,10 @@ static int dwc3_gadget_pullup(struct usb_gadget *g, int is_on)
 	}
 
 	if (dwc->pullups_connected == is_on) {
+		if (is_on) {
+			extern int bixi_usb_stage;
+			WRITE_ONCE(bixi_usb_stage, 3);
+		}
 		pm_runtime_put(dwc->dev);
 		return 0;
 	}
@@ -2897,6 +2905,10 @@ static int dwc3_gadget_pullup(struct usb_gadget *g, int is_on)
 	else
 		ret = dwc3_gadget_soft_connect(dwc);
 	pr_info("lavender-trace: dwc3 soft connect/disconnect returned %d\n", ret);
+	if (is_on && !ret) {
+		extern int bixi_usb_stage;
+		WRITE_ONCE(bixi_usb_stage, 3);
+	}
 	mutex_unlock(&dwc->connect_mutex);
 
 	pm_runtime_put(dwc->dev);
