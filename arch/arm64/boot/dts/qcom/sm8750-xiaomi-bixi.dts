@@ -131,6 +131,21 @@
 	};
 
 	reserved-memory {
+		dump-display@81cf4000 {
+			reg = <0x0 0x81cf4000 0x0 0x800>;
+			no-map;
+		};
+
+		lost-reg@9b09c000 {
+			reg = <0x0 0x9b09c000 0x0 0x4000>;
+			no-map;
+		};
+
+		lost-reg@9eb80000 {
+			reg = <0x0 0x9eb80000 0x0 0x80000>;
+			no-map;
+		};
+
 		/* Match stock ramoops-region zone offsets so Slot B pstore can read console-ramoops. */
 		ramoops@a3500000 {
 			compatible = "ramoops";
@@ -605,6 +620,18 @@
 		bias-disable;
 		power-source = <1>;
 	};
+};
+
+/delete-node/ &cpusys_vm_mem;
+
+&gunyah_hyp_mem {
+	/* Stock gunyah_hyp_region spans 18 MiB (0x80000000..0x81200000). */
+	reg = <0x0 0x80000000 0x0 0x1200000>;
+};
+
+&xbl_ramdump_mem {
+	/* Stock xbl_ramdump_region spans 2 MiB (0xb8000000..0xb8200000). */
+	reg = <0x0 0xb8000000 0x0 0x200000>;
 };
 
 &adspslpi_mem {
@@ -1153,6 +1180,8 @@
 	phy-names = "usb2-phy";
 	maximum-speed = "high-speed";
 	dr_mode = "peripheral";
+	qcom,select-utmi-as-pipe-clk;
+	/delete-property/ usb-role-switch;
 
 	status = "okay";
 };
