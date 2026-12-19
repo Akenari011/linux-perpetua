@@ -114,6 +114,10 @@
 #include <asm/setup.h>
 #include <asm/sections.h>
 #include <asm/cacheflush.h>
+#ifdef CONFIG_ARM64
+#include <linux/arm-smccc.h>
+#include <uapi/linux/psci.h>
+#endif
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/initcall.h>
@@ -1586,6 +1590,15 @@ static int __ref kernel_init(void *unused)
 	rcu_end_inkernel_boot();
 
 	do_sysctl_args();
+
+#ifdef CONFIG_ARM64
+	/* bixi-diag beacon 2: prove kernel reached PID 1 handoff (after all initcalls & initramfs). */
+	{
+		struct arm_smccc_res bixi_res;
+
+		arm_smccc_smc(PSCI_0_2_FN_SYSTEM_RESET, 0, 0, 0, 0, 0, 0, 0, &bixi_res);
+	}
+#endif
 
 	if (ramdisk_execute_command) {
 		ret = run_init_process(ramdisk_execute_command);
