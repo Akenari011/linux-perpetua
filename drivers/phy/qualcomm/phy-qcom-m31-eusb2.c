@@ -213,6 +213,10 @@ static int m31eusb2_phy_init(struct phy *uphy)
 				    FIELD_PREP(FSEL, data->fsel));
 	m31eusb2_phy_write_sequence(phy, data->override_seq, data->override_seq_nregs);
 	m31eusb2_phy_write_sequence(phy, data->reset_seq, data->reset_seq_nregs);
+	{
+		extern int bixi_phy_stage;
+		WRITE_ONCE(bixi_phy_stage, 3);
+	}
 
 	return 0;
 
@@ -291,6 +295,11 @@ static int m31eusb2_phy_probe(struct platform_device *pdev)
 				     "failed to get repeater\n");
 
 	phy_provider = devm_of_phy_provider_register(dev, of_phy_simple_xlate);
+	if (!IS_ERR(phy_provider)) {
+		extern int bixi_phy_stage;
+		if (READ_ONCE(bixi_phy_stage) < 2)
+			WRITE_ONCE(bixi_phy_stage, 2);
+	}
 
 	return PTR_ERR_OR_ZERO(phy_provider);
 }

@@ -118,19 +118,34 @@
 #include <linux/arm-smccc.h>
 #include <linux/kthread.h>
 #include <uapi/linux/psci.h>
-int bixi_usb_stage;
+int bixi_qcom_stage;
+int bixi_phy_stage;
 static int bixi_diag_wdt(void *unused)
 {
 	struct arm_smccc_res res;
+	int q, p, delay_s;
 	msleep(10000);
-	if (READ_ONCE(bixi_usb_stage) == 0)
-		arm_smccc_smc(PSCI_0_2_FN_SYSTEM_RESET, 0, 0, 0, 0, 0, 0, 0, &res);
-	msleep(10000);
-	if (READ_ONCE(bixi_usb_stage) == 2)
-		arm_smccc_smc(PSCI_0_2_FN_SYSTEM_RESET, 0, 0, 0, 0, 0, 0, 0, &res);
-	msleep(25000);
-	if (READ_ONCE(bixi_usb_stage) == 1)
-		arm_smccc_smc(PSCI_0_2_FN_SYSTEM_RESET, 0, 0, 0, 0, 0, 0, 0, &res);
+	q = READ_ONCE(bixi_qcom_stage);
+	p = READ_ONCE(bixi_phy_stage);
+	if (q == 0)
+		delay_s = 0;       /* ~10s: dwc3_qcom_probe never entered */
+	else if (q == 1)
+		delay_s = 5;       /* ~15s: failed/deferred at resets or clks */
+	else if (q == 2)
+		delay_s = 10;      /* ~20s: failed/deferred at setup_irq */
+	else if (q == 3 && p < 2)
+		delay_s = 15;      /* ~25s: in core_probe; m31 not probed (p=0 no rptr, p=1 rptr ok) */
+	else if (q == 3 && p == 2)
+		delay_s = 20;      /* ~30s: in core_probe; m31 probed, init not ok */
+	else if (q == 3 && p >= 3)
+		delay_s = 25;      /* ~35s: in core_probe; m31 init ok, later failed */
+	else if (q == 4)
+		delay_s = 30;      /* ~40s: interconnect_init failed */
+	else
+		return 0;          /* q >= 5: dwc3_qcom_probe succeeded! */
+	if (delay_s)
+		msleep(delay_s * 1000);
+	arm_smccc_smc(PSCI_0_2_FN_SYSTEM_RESET, 0, 0, 0, 0, 0, 0, 0, &res);
 	return 0;
 }
 #endif

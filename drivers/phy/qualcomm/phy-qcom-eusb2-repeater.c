@@ -287,6 +287,11 @@ static int eusb2_repeater_probe(struct platform_device *pdev)
 	phy_provider = devm_of_phy_provider_register(dev, of_phy_simple_xlate);
 	if (IS_ERR(phy_provider))
 		return PTR_ERR(phy_provider);
+	{
+		extern int bixi_phy_stage;
+		if (READ_ONCE(bixi_phy_stage) < 1)
+			WRITE_ONCE(bixi_phy_stage, 1);
+	}
 
 	return 0;
 }

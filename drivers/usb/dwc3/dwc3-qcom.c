@@ -708,6 +708,11 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	int			ret;
 	bool			wakeup_source;
 
+	{
+		extern int bixi_qcom_stage;
+		if (READ_ONCE(bixi_qcom_stage) < 1)
+			WRITE_ONCE(bixi_qcom_stage, 1);
+	}
 	qcom = devm_kzalloc(&pdev->dev, sizeof(*qcom), GFP_KERNEL);
 	if (!qcom)
 		return -ENOMEM;
@@ -759,6 +764,11 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 		goto clk_disable;
 	}
 
+	{
+		extern int bixi_qcom_stage;
+		if (READ_ONCE(bixi_qcom_stage) < 2)
+			WRITE_ONCE(bixi_qcom_stage, 2);
+	}
 	ret = dwc3_qcom_setup_irq(qcom, pdev);
 	if (ret) {
 		dev_err(dev, "failed to setup IRQs, err=%d\n", ret);
@@ -796,12 +806,22 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	probe_data.res = &res;
 	probe_data.ignore_clocks_and_resets = true;
 	probe_data.properties = DWC3_DEFAULT_PROPERTIES;
+	{
+		extern int bixi_qcom_stage;
+		if (READ_ONCE(bixi_qcom_stage) < 3)
+			WRITE_ONCE(bixi_qcom_stage, 3);
+	}
 	ret = dwc3_core_probe(&probe_data);
 	if (ret)  {
 		ret = dev_err_probe(dev, ret, "failed to register DWC3 Core\n");
 		goto clk_disable;
 	}
 
+	{
+		extern int bixi_qcom_stage;
+		if (READ_ONCE(bixi_qcom_stage) < 4)
+			WRITE_ONCE(bixi_qcom_stage, 4);
+	}
 	ret = dwc3_qcom_interconnect_init(qcom);
 	if (ret)
 		goto remove_core;
@@ -829,8 +849,8 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	}
 
 	{
-		extern int bixi_usb_stage;
-		WRITE_ONCE(bixi_usb_stage, 1);
+		extern int bixi_qcom_stage;
+		WRITE_ONCE(bixi_qcom_stage, 5);
 	}
 	return 0;
 
