@@ -897,9 +897,16 @@ static int bixi_panel_probe(struct mipi_dsi_device *dsi)
 	if (ret)
 		return ret;
 
+	/*
+	 * Stock DT lists DSC 1.2, but the panel 0x91 PPS bytes programmed by
+	 * HyperOS match DSC 1.1 (first_line_bpg_offset=12, nfl=0x0319/
+	 * slice=0x02ce on prim, nfl=0x08bb/slice=0x078e on sec, final=0x10f0).
+	 * Using 1.2 selects first_line_bpg_offset=14 (nfl=0x039d) and causes
+	 * magenta striped DSC decode corruption on hardware.
+	 */
 	dsi->dsc = &ctx->dsc;
 	ctx->dsc.dsc_version_major = 1;
-	ctx->dsc.dsc_version_minor = 2;
+	ctx->dsc.dsc_version_minor = 1;
 	ctx->dsc.slice_height = ctx->desc->slice_height;
 	ctx->dsc.slice_width = ctx->desc->slice_width;
 	ctx->dsc.slice_count = ctx->desc->slice_count;
