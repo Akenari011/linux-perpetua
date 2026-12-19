@@ -1200,9 +1200,7 @@
 	status = "okay";
 };
 
-/* Diagnostic overrides (bixi-diag): inner panel only (dsi0) + USB gadget + UFS */
-&mdss_dsi1 { status = "disabled"; };
-&mdss_dsi1_phy { status = "disabled"; };
+/* Diagnostic overrides (bixi-diag): both panels (dsi0+dsi1) + USB gadget + UFS */
 &gpu { status = "disabled"; };
 &iris { status = "disabled"; };
 &lpass_vamacro { status = "disabled"; };
