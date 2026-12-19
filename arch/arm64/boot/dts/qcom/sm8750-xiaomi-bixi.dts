@@ -30,7 +30,7 @@
 		#size-cells = <2>;
 		ranges;
 
-		bootargs = "rdinit=/init console=tty0 panic=10 loglevel=7 ignore_loglevel log_buf_len=2M bootconfig mem_sleep_default=s2idle";
+		bootargs = "rdinit=/init console=tty0 panic=10 loglevel=7 ignore_loglevel log_buf_len=2M bootconfig mem_sleep_default=s2idle clk_ignore_unused pd_ignore_unused";
 
 		/*
 		 * Stock bootloader shares qcom,sun-mtp / qcom,sunp-mtp compatible.
@@ -46,30 +46,7 @@
 			keep-bootargs = "androidboot.slot_suffix=";
 		};
 
-		/* Diagnostic: keep bootloader splash alive and let simpledrm print console */
-		framebuffer: framebuffer@fc800000 {
-			compatible = "simple-framebuffer";
-			reg = <0x0 0xfc800000 0x0 (1224 * 2912 * 4)>;
-			width = <1224>;
-			height = <2912>;
-			stride = <(1224 * 4)>;
-			format = "a8r8g8b8";
-			clocks = <&gcc GCC_DISP_HF_AXI_CLK>,
-				 <&dispcc DISP_CC_MDSS_AHB_CLK>,
-				 <&dispcc DISP_CC_MDSS_MDP_CLK>,
-				 <&dispcc DISP_CC_MDSS_VSYNC_CLK>,
-				 <&dispcc DISP_CC_MDSS_ESC0_CLK>,
-				 <&dispcc DISP_CC_MDSS_BYTE0_CLK>,
-				 <&dispcc DISP_CC_MDSS_BYTE0_INTF_CLK>,
-				 <&dispcc DISP_CC_MDSS_PCLK0_CLK>,
-				 <&dispcc DISP_CC_MDSS_ESC1_CLK>,
-				 <&dispcc DISP_CC_MDSS_BYTE1_CLK>,
-				 <&dispcc DISP_CC_MDSS_BYTE1_INTF_CLK>,
-				 <&dispcc DISP_CC_MDSS_PCLK1_CLK>;
-			power-domains = <&dispcc MDSS_GDSC>,
-					<&dispcc MDSS_INT2_GDSC>;
-			required-opps = <&rpmhpd_opp_nom_l1>, <&rpmhpd_opp_nom_l1>;
-		};
+		/* Diagnostic v2: omit simple-framebuffer so simpledrm does not touch dispcc/0xfc800000 on cmd-mode panel. */
 	};
 
 	clocks {
@@ -154,11 +131,11 @@
 	};
 
 	reserved-memory {
+		/* Match stock ramoops-region zone offsets so Slot B pstore can read console-ramoops. */
 		ramoops@a3500000 {
 			compatible = "ramoops";
 			reg = <0x0 0xa3500000 0x0 0x400000>;
-			record-size = <0x20000>;
-			console-size = <0x1e0000>;
+			console-size = <0x200000>;
 			pmsg-size = <0x200000>;
 			no-map;
 		};
@@ -1216,4 +1193,7 @@
 &pmih0108_haptics { status = "disabled"; };
 &gpi_dma1 { status = "disabled"; };
 &gpi_dma2 { status = "disabled"; };
+&usb_dwc3_hs { /delete-property/ remote-endpoint; };
+&pmic_glink_hs_in { /delete-property/ remote-endpoint; };
+&pmic_glink { status = "disabled"; };
 / { /delete-node/ sound; };
