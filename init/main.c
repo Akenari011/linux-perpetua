@@ -116,33 +116,58 @@
 #include <asm/cacheflush.h>
 #ifdef CONFIG_ARM64
 #include <linux/arm-smccc.h>
+#include <linux/device.h>
 #include <linux/kthread.h>
+#include <linux/of.h>
+#include <linux/of_platform.h>
+#include <linux/platform_device.h>
 #include <uapi/linux/psci.h>
 int bixi_qcom_stage;
 int bixi_phy_stage;
+static bool bixi_node_bound(const char *path)
+{
+	struct device_node *np = of_find_node_by_path(path);
+	struct platform_device *pdev;
+	bool ok;
+	if (!np)
+		return false;
+	pdev = of_find_device_by_node(np);
+	of_node_put(np);
+	if (!pdev)
+		return false;
+	ok = device_is_bound(&pdev->dev);
+	put_device(&pdev->dev);
+	return ok;
+}
 static int bixi_diag_wdt(void *unused)
 {
 	struct arm_smccc_res res;
-	int q, p, delay_s;
+	int delay_s = 50;
 	msleep(10000);
-	q = READ_ONCE(bixi_qcom_stage);
-	p = READ_ONCE(bixi_phy_stage);
-	if (q == 0)
-		delay_s = 0;       /* ~10s: dwc3_qcom_probe never entered */
-	else if (q == 1)
-		delay_s = 5;       /* ~15s: failed/deferred at resets or clks */
-	else if (q == 2)
-		delay_s = 10;      /* ~20s: failed/deferred at setup_irq */
-	else if (q == 3 && p < 2)
-		delay_s = 15;      /* ~25s: in core_probe; m31 not probed (p=0 no rptr, p=1 rptr ok) */
-	else if (q == 3 && p == 2)
-		delay_s = 20;      /* ~30s: in core_probe; m31 probed, init not ok */
-	else if (q == 3 && p >= 3)
-		delay_s = 25;      /* ~35s: in core_probe; m31 init ok, later failed */
-	else if (q == 4)
-		delay_s = 30;      /* ~40s: interconnect_init failed */
-	else
-		return 0;          /* q >= 5: dwc3_qcom_probe succeeded! */
+	if (READ_ONCE(bixi_qcom_stage) >= 5)
+		return 0;
+	if (!bixi_node_bound("/soc@0/rsc@16500000"))
+		delay_s = 0;       /* ~10s: apps_rsc not bound */
+	else if (!bixi_node_bound("/soc@0/rsc@16500000/power-controller"))
+		delay_s = 5;       /* ~15s: rpmhpd not bound */
+	else if (!bixi_node_bound("/soc@0/clock-controller@100000"))
+		delay_s = 10;      /* ~20s: gcc not bound */
+	else if (!bixi_node_bound("/soc@0/clock-controller@f204008"))
+		delay_s = 15;      /* ~25s: tcsrcc not bound */
+	else if (!bixi_node_bound("/soc@0/iommu@15000000"))
+		delay_s = 20;      /* ~30s: apps_smmu not bound */
+	else if (!bixi_node_bound("/soc@0/interconnect@16e0000"))
+		delay_s = 25;      /* ~35s: aggre1_noc not bound */
+	else if (!bixi_node_bound("/soc@0/rsc@16500000/regulators-0") ||
+		 !bixi_node_bound("/soc@0/rsc@16500000/regulators-1") ||
+		 !bixi_node_bound("/soc@0/rsc@16500000/regulators-3"))
+		delay_s = 30;      /* ~40s: rpmh regulators not bound */
+	else if (!bixi_node_bound("/soc@0/spmi@c400000"))
+		delay_s = 35;      /* ~45s: spmi_bus not bound */
+	else if (!bixi_node_bound("/soc@0/spmi@c400000/pmic@7/phy@fd00"))
+		delay_s = 40;      /* ~50s: eusb2_repeater not bound */
+	else if (!bixi_node_bound("/soc@0/phy@88e3000"))
+		delay_s = 45;      /* ~55s: usb_hsphy (m31) not bound */
 	if (delay_s)
 		msleep(delay_s * 1000);
 	arm_smccc_smc(PSCI_0_2_FN_SYSTEM_RESET, 0, 0, 0, 0, 0, 0, 0, &res);
