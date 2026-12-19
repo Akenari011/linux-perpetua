@@ -895,8 +895,7 @@ static int bixi_panel_probe(struct mipi_dsi_device *dsi)
 
 	dsi->lanes = ctx->desc->lanes;
 	dsi->format = MIPI_DSI_FMT_RGB101010;
-	dsi->mode_flags = MIPI_DSI_CLOCK_NON_CONTINUOUS |
-			  MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT;
+	dsi->mode_flags = MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT;
 
 	ctx->panel.prepare_prev_first = true;
 	ctx->panel.backlight = bixi_panel_create_backlight(dsi);

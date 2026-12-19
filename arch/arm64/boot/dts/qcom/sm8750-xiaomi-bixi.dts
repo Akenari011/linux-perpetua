@@ -664,7 +664,6 @@
 };
 
 &i2c6 {
-	qcom,shared-se;
 	status = "okay";
 
 	fuel_gauge_slave: fuel-gauge@55 {
