@@ -475,13 +475,13 @@ static int bixi_panel_power_on(struct bixi_panel *ctx)
 		goto err_vddd;
 	usleep_range(10000, 11000);
 
-	/* Stock reset sequence: deassert 1 ms, assert 1 ms, deassert 10 ms. */
+	/* Reset pulse (widened from stock 1/1/10 ms to avoid cold/warm -110 DMA timeouts). */
 	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
-	usleep_range(1000, 1500);
+	usleep_range(2000, 3000);
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
-	usleep_range(1000, 1500);
+	usleep_range(10000, 12000);
 	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
-	usleep_range(10000, 11000);
+	msleep(40);
 
 	return 0;
 
@@ -538,6 +538,17 @@ static int bixi_panel_prepare(struct drm_panel *panel)
 	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 
 	ret = bixi_panel_on(ctx);
+	if (ret == -ETIMEDOUT) {
+		dev_warn(dev, "panel init timed out (-110), resetting and retrying once\n");
+		ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+		bixi_panel_power_off(ctx);
+		msleep(50);
+		ret = bixi_panel_power_on(ctx);
+		if (ret)
+			return ret;
+		ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+		ret = bixi_panel_on(ctx);
+	}
 	if (ret < 0) {
 		dev_err(dev, "failed to initialise panel: %d\n", ret);
 		goto err;
