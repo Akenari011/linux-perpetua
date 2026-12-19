@@ -28,7 +28,9 @@
 #include <linux/memblock.h>
 #include <linux/of_fdt.h>
 #include <linux/efi.h>
+#include <linux/arm-smccc.h>
 #include <linux/psci.h>
+#include <uapi/linux/psci.h>
 #include <linux/sched/task.h>
 #include <linux/scs.h>
 #include <linux/mm.h>
@@ -207,6 +209,13 @@ static void __init setup_machine_fdt(phys_addr_t dt_phys)
 
 	if (IS_ENABLED(CONFIG_ARM64_FDT_HANDOFF) && dt_virt)
 		dt_phys = setup_fdt_handoff(dt_phys, &dt_virt, &size);
+
+	/* bixi-diag beacon: prove kernel entered setup_machine_fdt() and passed fdt_handoff(). */
+	{
+		struct arm_smccc_res bixi_res;
+
+		arm_smccc_smc(PSCI_0_2_FN_SYSTEM_RESET, 0, 0, 0, 0, 0, 0, 0, &bixi_res);
+	}
 
 	/*
 	 * dt_virt is a fixmap address, hence __pa(dt_virt) can't be used.
