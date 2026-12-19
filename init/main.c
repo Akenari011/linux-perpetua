@@ -114,66 +114,7 @@
 #include <asm/setup.h>
 #include <asm/sections.h>
 #include <asm/cacheflush.h>
-#ifdef CONFIG_ARM64
-#include <linux/arm-smccc.h>
-#include <linux/device.h>
-#include <linux/kthread.h>
-#include <linux/of.h>
-#include <linux/of_platform.h>
-#include <linux/platform_device.h>
-#include <uapi/linux/psci.h>
-int bixi_qcom_stage;
-int bixi_phy_stage;
-static bool bixi_node_bound(const char *path)
-{
-	struct device_node *np = of_find_node_by_path(path);
-	struct platform_device *pdev;
-	bool ok;
-	if (!np)
-		return false;
-	pdev = of_find_device_by_node(np);
-	of_node_put(np);
-	if (!pdev)
-		return false;
-	ok = device_is_bound(&pdev->dev);
-	put_device(&pdev->dev);
-	return ok;
-}
-static int bixi_diag_wdt(void *unused)
-{
-	struct arm_smccc_res res;
-	int delay_s = 50;
-	msleep(10000);
-	if (READ_ONCE(bixi_qcom_stage) >= 5)
-		return 0;
-	if (!bixi_node_bound("/soc@0/rsc@16500000"))
-		delay_s = 0;       /* ~10s: apps_rsc not bound */
-	else if (!bixi_node_bound("/soc@0/rsc@16500000/power-controller"))
-		delay_s = 5;       /* ~15s: rpmhpd not bound */
-	else if (!bixi_node_bound("/soc@0/clock-controller@100000"))
-		delay_s = 10;      /* ~20s: gcc not bound */
-	else if (!bixi_node_bound("/soc@0/clock-controller@f204008"))
-		delay_s = 15;      /* ~25s: tcsrcc not bound */
-	else if (!bixi_node_bound("/soc@0/iommu@15000000"))
-		delay_s = 20;      /* ~30s: apps_smmu not bound */
-	else if (!bixi_node_bound("/soc@0/interconnect@16e0000"))
-		delay_s = 25;      /* ~35s: aggre1_noc not bound */
-	else if (!bixi_node_bound("/soc@0/rsc@16500000/regulators-0") ||
-		 !bixi_node_bound("/soc@0/rsc@16500000/regulators-1") ||
-		 !bixi_node_bound("/soc@0/rsc@16500000/regulators-3"))
-		delay_s = 30;      /* ~40s: rpmh regulators not bound */
-	else if (!bixi_node_bound("/soc@0/spmi@c400000"))
-		delay_s = 35;      /* ~45s: spmi_bus not bound */
-	else if (!bixi_node_bound("/soc@0/spmi@c400000/pmic@7/phy@fd00"))
-		delay_s = 40;      /* ~50s: eusb2_repeater not bound */
-	else if (!bixi_node_bound("/soc@0/phy@88e3000"))
-		delay_s = 45;      /* ~55s: usb_hsphy (m31) not bound */
-	if (delay_s)
-		msleep(delay_s * 1000);
-	arm_smccc_smc(PSCI_0_2_FN_SYSTEM_RESET, 0, 0, 0, 0, 0, 0, 0, &res);
-	return 0;
-}
-#endif
+
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/initcall.h>
@@ -1646,10 +1587,6 @@ static int __ref kernel_init(void *unused)
 	rcu_end_inkernel_boot();
 
 	do_sysctl_args();
-
-#ifdef CONFIG_ARM64
-	kthread_run(bixi_diag_wdt, NULL, "bixi_diag_wdt");
-#endif
 
 	if (ramdisk_execute_command) {
 		ret = run_init_process(ramdisk_execute_command);
