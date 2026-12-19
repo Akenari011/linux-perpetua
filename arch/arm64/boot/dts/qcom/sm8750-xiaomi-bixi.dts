@@ -158,6 +158,7 @@
 		/* Bootloader splash framebuffer (stock splash_region). */
 		cont_splash_mem: cont-splash@fc800000 {
 			reg = <0x0 0xfc800000 0x0 0x2b00000>;
+			iommu-addresses = <&mdss 0x0 0xfc800000 0x0 0x2b00000>;
 			no-map;
 		};
 	};
@@ -1199,10 +1200,7 @@
 	status = "okay";
 };
 
-/* Diagnostic overrides (bixi-diag): isolate core boot + simple-framebuffer + USB gadget */
-&mdss { status = "disabled"; };
-&mdss_dsi0 { status = "disabled"; };
-&mdss_dsi0_phy { status = "disabled"; };
+/* Diagnostic overrides (bixi-diag): inner panel only (dsi0) + USB gadget + UFS */
 &mdss_dsi1 { status = "disabled"; };
 &mdss_dsi1_phy { status = "disabled"; };
 &gpu { status = "disabled"; };
