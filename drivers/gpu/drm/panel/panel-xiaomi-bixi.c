@@ -602,11 +602,7 @@ static void bixi_panel_bl_work(struct work_struct *work)
 	ret = mipi_dsi_dcs_set_display_brightness_large(ctx->dsi, br);
 	dev_info(&ctx->dsi->dev, "bl delayed seq=%u step=%u br=%u ret=%d\n",
 		 ctx->seq, ctx->bl_step, br, ret);
-	/* First wake frame can take ~266 ms; resend once at ~360 ms total. */
-	if (ctx->bl_step == 0) {
-		ctx->bl_step = 1;
-		schedule_delayed_work(&ctx->bl_work, msecs_to_jiffies(300));
-	}
+	/* Single post-first-frame resend avoids colliding with the wake DSC commit. */
 }
 
 static int bixi_panel_enable(struct drm_panel *panel)
@@ -618,8 +614,8 @@ static int bixi_panel_enable(struct drm_panel *panel)
 		int bret = mipi_dsi_dcs_set_display_brightness_large(ctx->dsi, br);
 
 		dev_info(&ctx->dsi->dev, "enable seq=%u br=%u ret=%d\n", ctx->seq, br, bret);
-		ctx->bl_step = 0;
-		schedule_delayed_work(&ctx->bl_work, msecs_to_jiffies(60));
+		ctx->bl_step = 1;
+		schedule_delayed_work(&ctx->bl_work, msecs_to_jiffies(400));
 	}
 	return 0;
 }

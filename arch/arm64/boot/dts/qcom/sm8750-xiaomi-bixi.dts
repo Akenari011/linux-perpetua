@@ -1144,8 +1144,8 @@
 		drive-strength = <8>;
 		bias-pull-down;
 	};
-	/* Stock bixi DTB leaves CTS (gpio24) bias-disable and only pulls RTS down. */
-	qup_uart14_bixi_cts_rts: qup-uart14-bixi-cts-rts-state {
+	/* Match stock bixi qupv3_se14_4uart_pins: CTS/RX bias-disable, RTS down, TX up. */
+	qup_uart14_bixi_active: qup-uart14-bixi-active-state {
 		cts-pins {
 			pins = "gpio24";
 			function = "qup2_se6";
@@ -1159,6 +1159,20 @@
 			drive-strength = <2>;
 			bias-pull-down;
 		};
+
+		tx-pins {
+			pins = "gpio26";
+			function = "qup2_se6";
+			drive-strength = <2>;
+			bias-pull-up;
+		};
+
+		rx-pins {
+			pins = "gpio27";
+			function = "qup2_se6";
+			drive-strength = <2>;
+			bias-disable;
+		};
 	};
 };
 
@@ -1167,7 +1181,7 @@
 };
 
 &uart14 {
-	pinctrl-0 = <&qup_uart14_default>, <&qup_uart14_bixi_cts_rts>;
+	pinctrl-0 = <&qup_uart14_bixi_active>;
 	pinctrl-names = "default";
 	status = "okay";
 
@@ -1182,9 +1196,14 @@
 		vddrfa1p2-supply = <&vreg_pmu_rfa_1p2>;
 		vddrfa1p8-supply = <&vreg_pmu_rfa_1p8>;
 
-		/* Avoid HCI_IBS_WAKE_ACK desync & 0x2042 timeout crashing WCN7860 SoC. */
+		/*
+		 * Disable both IBS and controller deep sleep: gngbtnv20.bin tag 27
+		 * enables deep sleep (0x01), which leaves the controller able to sleep
+		 * while the host never sends HCI_IBS_WAKE_IND.
+		 */
 		qcom,no-inband-sleep;
-		/* Keep stock CTS/RTS + 3.2 Mbps (921600 times out gngbtfw20.mbn download). */
+		qcom,no-deep-sleep;
+		/* Keep stock 4-wire pins + 3.2 Mbps (921600 times out gngbtfw20.mbn download). */
 		max-speed = <3200000>;
 	};
 };
