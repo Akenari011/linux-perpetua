@@ -562,6 +562,15 @@ static int bixi_panel_prepare(struct drm_panel *panel)
 	}
 
 	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+
+	/* init_head writes 0x51=0x0000; restore saved brightness after wake. */
+	if (ctx->panel.backlight) {
+		u16 br = backlight_get_brightness(ctx->panel.backlight);
+
+		if (br)
+			mipi_dsi_dcs_set_display_brightness_large(ctx->dsi, br);
+	}
+
 	return 0;
 
 err:
