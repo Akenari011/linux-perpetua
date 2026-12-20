@@ -1184,8 +1184,8 @@
 
 		/* Avoid HCI_IBS_WAKE_ACK desync & 0x2042 timeout crashing WCN7860 SoC. */
 		qcom,no-inband-sleep;
-		/* Keep stock CTS/RTS (gpio24 bias-disable) with 921600 to stop H4 desync. */
-		max-speed = <921600>;
+		/* Keep stock CTS/RTS + 3.2 Mbps (921600 times out gngbtfw20.mbn download). */
+		max-speed = <3200000>;
 	};
 };
 

@@ -69,6 +69,7 @@ struct bixi_panel {
 	struct gpio_desc *reset_gpio;
 	struct delayed_work bl_work;
 	u32 seq;
+	u8 bl_step;
 	u8 dcs_reg;
 	u8 dcs_count;
 };
@@ -599,7 +600,13 @@ static void bixi_panel_bl_work(struct work_struct *work)
 	/* Stock o8_42_02_0a sets qcom,bl-update-flag = delay_until_first_frame (HS mode). */
 	br = ctx->panel.backlight->props.brightness ? : BIXI_DEFAULT_BRIGHTNESS;
 	ret = mipi_dsi_dcs_set_display_brightness_large(ctx->dsi, br);
-	dev_info(&ctx->dsi->dev, "bl delayed seq=%u br=%u ret=%d\n", ctx->seq, br, ret);
+	dev_info(&ctx->dsi->dev, "bl delayed seq=%u step=%u br=%u ret=%d\n",
+		 ctx->seq, ctx->bl_step, br, ret);
+	/* First wake frame can take ~266 ms; resend once at ~360 ms total. */
+	if (ctx->bl_step == 0) {
+		ctx->bl_step = 1;
+		schedule_delayed_work(&ctx->bl_work, msecs_to_jiffies(300));
+	}
 }
 
 static int bixi_panel_enable(struct drm_panel *panel)
@@ -611,6 +618,7 @@ static int bixi_panel_enable(struct drm_panel *panel)
 		int bret = mipi_dsi_dcs_set_display_brightness_large(ctx->dsi, br);
 
 		dev_info(&ctx->dsi->dev, "enable seq=%u br=%u ret=%d\n", ctx->seq, br, bret);
+		ctx->bl_step = 0;
 		schedule_delayed_work(&ctx->bl_work, msecs_to_jiffies(60));
 	}
 	return 0;
