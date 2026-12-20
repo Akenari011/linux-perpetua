@@ -55,6 +55,7 @@ struct bixi_panel_desc {
 	u16 slice_width;
 	u16 slice_height;
 	u16 slice_count;
+	bool bl_lp_mode;
 };
 
 struct bixi_panel {
@@ -529,6 +530,19 @@ static int bixi_panel_on(struct bixi_panel *ctx)
 	return dsi_ctx.accum_err;
 }
 
+static int bixi_panel_set_brightness(struct bixi_panel *ctx, u16 brightness)
+{
+	bool lpm = ctx->desc->bl_lp_mode;
+	int ret;
+
+	if (lpm)
+		ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+	ret = mipi_dsi_dcs_set_display_brightness_large(ctx->dsi, brightness);
+	if (lpm)
+		ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	return ret;
+}
+
 static int bixi_panel_prepare(struct drm_panel *panel)
 {
 	struct bixi_panel *ctx = to_bixi_panel(panel);
@@ -575,7 +589,7 @@ static int bixi_panel_prepare(struct drm_panel *panel)
 	/* init_head writes 0x51=0x0000; use props.brightness (not get_brightness, which is 0 while blanked). */
 	if (ctx->panel.backlight) {
 		u16 br = ctx->panel.backlight->props.brightness ? : BIXI_DEFAULT_BRIGHTNESS;
-		int bret = mipi_dsi_dcs_set_display_brightness_large(ctx->dsi, br);
+		int bret = bixi_panel_set_brightness(ctx, br);
 
 		dev_info(dev, "prepare done seq=%u br=%u ret=%d\n", ctx->seq, br, bret);
 	}
@@ -599,7 +613,7 @@ static void bixi_panel_bl_work(struct work_struct *work)
 		return;
 	/* Stock o8_42_02_0a sets qcom,bl-update-flag = delay_until_first_frame (HS mode). */
 	br = ctx->panel.backlight->props.brightness ? : BIXI_DEFAULT_BRIGHTNESS;
-	ret = mipi_dsi_dcs_set_display_brightness_large(ctx->dsi, br);
+	ret = bixi_panel_set_brightness(ctx, br);
 	dev_info(&ctx->dsi->dev, "bl delayed seq=%u step=%u br=%u ret=%d\n",
 		 ctx->seq, ctx->bl_step, br, ret);
 	/* Single post-first-frame resend avoids colliding with the wake DSC commit. */
@@ -611,7 +625,7 @@ static int bixi_panel_enable(struct drm_panel *panel)
 
 	if (ctx->panel.backlight) {
 		u16 br = ctx->panel.backlight->props.brightness ? : BIXI_DEFAULT_BRIGHTNESS;
-		int bret = mipi_dsi_dcs_set_display_brightness_large(ctx->dsi, br);
+		int bret = bixi_panel_set_brightness(ctx, br);
 
 		dev_info(&ctx->dsi->dev, "enable seq=%u br=%u ret=%d\n", ctx->seq, br, bret);
 		ctx->bl_step = 1;
@@ -768,6 +782,8 @@ static const struct bixi_panel_desc bixi_sec_desc = {
 	.slice_width = 604,
 	.slice_height = 12,
 	.slice_count = 2,
+	/* Stock o8_42_02_0a_sec sets qcom,bl-dsc-cmd-state = "dsi_lp_mode". */
+	.bl_lp_mode = true,
 };
 
 static int bixi_panel_get_modes(struct drm_panel *panel,
@@ -896,7 +912,7 @@ static int bixi_panel_bl_update_status(struct backlight_device *bl)
 		return 0;
 
 	dev_info(&dsi->dev, "bl update=%u (prop=%u power=%u prepared=%d)\n", brightness, bl->props.brightness, bl->props.power, ctx->panel.prepared);
-	return mipi_dsi_dcs_set_display_brightness_large(dsi, brightness);
+	return bixi_panel_set_brightness(ctx, brightness);
 }
 
 static const struct backlight_ops bixi_panel_bl_ops = {
