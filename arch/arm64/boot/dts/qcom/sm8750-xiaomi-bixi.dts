@@ -520,6 +520,8 @@
 &pcie0 {
 	pinctrl-0 = <&pcie0_default_state>;
 	pinctrl-names = "default";
+	/* Cap WCN7860 link to Gen.2 x2 for signal margin against AER errors. */
+	max-link-speed = <2>;
 
 	status = "okay";
 };
