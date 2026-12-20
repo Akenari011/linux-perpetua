@@ -654,7 +654,7 @@
 };
 
 &i2c5 {
-	qcom,shared-se;
+	/* SE5 firmware runs in FIFO mode (FIFO_IF_DISABLE=0), not GPI DMA. */
 	status = "okay";
 
 	fuel_gauge_master: fuel-gauge@55 {
@@ -1133,6 +1133,8 @@
 };
 
 &uart14 {
+	pinctrl-0 = <&qup_uart14_default>, <&qup_uart14_cts_rts>;
+	pinctrl-names = "default";
 	status = "okay";
 
 	bluetooth {
