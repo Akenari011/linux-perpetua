@@ -314,6 +314,8 @@ static void dsi_mgr_bridge_pre_enable(struct drm_bridge *bridge,
 	int ret;
 
 	DBG("id=%d", id);
+	dev_info(&msm_dsi->pdev->dev, "pre_enable enter id=%d bonded=%d\n",
+		 id, is_bonded_dsi);
 
 	/* Do nothing with the host if it is slave-DSI in case of bonded DSI */
 	if (is_bonded_dsi && !IS_MASTER_DSI_LINK(id))

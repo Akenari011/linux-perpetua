@@ -30,7 +30,7 @@
 		#size-cells = <2>;
 		ranges;
 
-		bootargs = "rdinit=/init console=tty0 panic=10 loglevel=7 log_buf_len=2M bootconfig mem_sleep_default=s2idle clk_ignore_unused pd_ignore_unused";
+		bootargs = "rdinit=/init console=tty0 panic=10 loglevel=7 log_buf_len=2M bootconfig mem_sleep_default=s2idle clk_ignore_unused pd_ignore_unused pcie_aspm=off";
 
 		/*
 		 * Stock bootloader shares qcom,sun-mtp / qcom,sunp-mtp compatible.
@@ -1140,6 +1140,22 @@
 		drive-strength = <8>;
 		bias-pull-down;
 	};
+	/* Stock bixi DTB leaves CTS (gpio24) bias-disable and only pulls RTS down. */
+	qup_uart14_bixi_cts_rts: qup-uart14-bixi-cts-rts-state {
+		cts-pins {
+			pins = "gpio24";
+			function = "qup2_se6";
+			drive-strength = <2>;
+			bias-disable;
+		};
+
+		rts-pins {
+			pins = "gpio25";
+			function = "qup2_se6";
+			drive-strength = <2>;
+			bias-pull-down;
+		};
+	};
 };
 
 &trust_ui_vm_mem {
@@ -1147,7 +1163,7 @@
 };
 
 &uart14 {
-	pinctrl-0 = <&qup_uart14_default>, <&qup_uart14_cts_rts>;
+	pinctrl-0 = <&qup_uart14_default>, <&qup_uart14_bixi_cts_rts>;
 	pinctrl-names = "default";
 	status = "okay";
 

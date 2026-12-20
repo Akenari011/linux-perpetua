@@ -119,10 +119,16 @@ static void panel_bridge_atomic_pre_enable(struct drm_bridge *bridge,
 	struct drm_crtc_state *old_crtc_state;
 
 	crtc = drm_atomic_get_new_crtc_for_encoder(atomic_state, encoder);
+	dev_info(panel_bridge->panel->dev,
+		 "panel_bridge pre_enable crtc=%d prepared=%d\n",
+		 !!crtc, panel_bridge->panel->prepared);
 	if (!crtc)
 		return;
 
 	old_crtc_state = drm_atomic_get_old_crtc_state(atomic_state, crtc);
+	if (old_crtc_state && old_crtc_state->self_refresh_active)
+		dev_info(panel_bridge->panel->dev,
+			 "panel_bridge pre_enable skipping self_refresh\n");
 	if (old_crtc_state && old_crtc_state->self_refresh_active)
 		return;
 

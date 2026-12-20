@@ -754,7 +754,8 @@ static const struct ath12k_hw_params ath12k_wifi7_hw_params[] = {
 				   BIT(NL80211_IFTYPE_P2P_GO),
 		.supports_monitor = true,
 
-		.idle_ps = true,
+		/* bixi WCN7860 hits PCIe AER & WMI -108/-110 crashes with ASPM/PS on. */
+		.idle_ps = false,
 		.download_calib = false,
 		.supports_suspend = true,
 		.tcl_ring_retry = false,
@@ -782,7 +783,7 @@ static const struct ath12k_hw_params ath12k_wifi7_hw_params[] = {
 
 		.otp_board_id_register = 0,
 
-		.supports_sta_ps = true,
+		.supports_sta_ps = false,
 
 		.acpi_guid = &wcn7850_uuid,
 
@@ -790,7 +791,7 @@ static const struct ath12k_hw_params ath12k_wifi7_hw_params[] = {
 
 		.iova_mask = 0,
 
-		.supports_aspm = true,
+		.supports_aspm = false,
 
 		.ce_ie_addr = NULL,
 		.ce_remap = NULL,
