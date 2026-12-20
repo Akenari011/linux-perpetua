@@ -532,9 +532,12 @@ static int bixi_panel_prepare(struct drm_panel *panel)
 	struct drm_dsc_picture_parameter_set pps;
 	int ret;
 
+	dev_info(dev, "prepare enter\n");
 	ret = bixi_panel_power_on(ctx);
-	if (ret)
+	if (ret) {
+		dev_err(dev, "power_on failed: %d\n", ret);
 		return ret;
+	}
 
 	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 
@@ -585,9 +588,13 @@ static int bixi_panel_disable(struct drm_panel *panel)
 	struct bixi_panel *ctx = to_bixi_panel(panel);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 
+	/* Stock o8_42_02_0a prim/sec off-command-state is dsi_lp_mode. */
+	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+	dev_info(&ctx->dsi->dev, "disable enter\n");
 	bixi_panel_send(&dsi_ctx, ctx->desc->off_cmds, ctx->desc->off_cmds_len);
 	mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 20);
+	dev_info(&ctx->dsi->dev, "disable exit err=%d\n", dsi_ctx.accum_err);
 
 	return dsi_ctx.accum_err;
 }
@@ -597,13 +604,17 @@ static int bixi_panel_unprepare(struct drm_panel *panel)
 	struct bixi_panel *ctx = to_bixi_panel(panel);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 
+	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+	dev_info(&ctx->dsi->dev, "unprepare enter\n");
 	mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 120);
 	if (dsi_ctx.accum_err)
 		dev_err(&ctx->dsi->dev, "failed to enter sleep mode: %d\n",
 			dsi_ctx.accum_err);
 
+	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 	bixi_panel_power_off(ctx);
+	dev_info(&ctx->dsi->dev, "unprepare exit\n");
 	return 0;
 }
 
