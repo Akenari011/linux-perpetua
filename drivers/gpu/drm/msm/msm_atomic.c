@@ -230,6 +230,19 @@ void msm_atomic_commit_tail(struct drm_atomic_commit *state)
 	/*
 	 * Push atomic updates down to hardware:
 	 */
+	{
+		struct drm_crtc *dbg_crtc;
+		struct drm_crtc_state *dbg_old, *dbg_new;
+		int dbg_i;
+
+		for_each_oldnew_crtc_in_state(state, dbg_crtc, dbg_old, dbg_new, dbg_i) {
+			if (dbg_new->active_changed || dbg_new->mode_changed || dbg_new->connectors_changed)
+				dev_info(dev->dev, "modeset crtc%d active=%d->%d mode_chg=%d active_chg=%d conn_chg=%d enc=%#x\n",
+					 dbg_crtc->base.id, dbg_old->active, dbg_new->active,
+					 dbg_new->mode_changed, dbg_new->active_changed,
+					 dbg_new->connectors_changed, dbg_new->encoder_mask);
+		}
+	}
 	drm_atomic_helper_commit_modeset_disables(dev, state);
 	drm_atomic_helper_commit_planes(dev, state, 0);
 	drm_atomic_helper_commit_modeset_enables(dev, state);

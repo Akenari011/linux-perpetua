@@ -1233,6 +1233,8 @@ static void dpu_crtc_disable(struct drm_crtc *crtc,
 	bool release_bandwidth = false;
 
 	DRM_DEBUG_KMS("crtc%d\n", crtc->base.id);
+	dev_info(crtc->dev->dev, "dpu_crtc_enable crtc%d enc=%#x sr=%d\n",
+		 crtc->base.id, crtc->state->encoder_mask, old_crtc_state->self_refresh_active);
 
 	/* If disable is triggered while in self refresh mode,
 	 * reset the encoder software state so that in enable

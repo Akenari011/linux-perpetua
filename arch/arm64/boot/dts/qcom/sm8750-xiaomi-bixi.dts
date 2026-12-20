@@ -1179,6 +1179,8 @@
 		vddrfa1p2-supply = <&vreg_pmu_rfa_1p2>;
 		vddrfa1p8-supply = <&vreg_pmu_rfa_1p8>;
 
+		/* Avoid HCI_IBS_WAKE_ACK desync & 0x2042 timeout crashing WCN7860 SoC. */
+		qcom,no-inband-sleep;
 		max-speed = <3200000>;
 	};
 };
