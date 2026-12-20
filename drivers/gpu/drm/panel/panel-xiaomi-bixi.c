@@ -500,6 +500,7 @@ static void bixi_panel_power_off(struct bixi_panel *ctx)
 	regulator_disable(ctx->vddd);
 	usleep_range(1000, 1500);
 	regulator_disable(ctx->vddio);
+	msleep(50);
 }
 
 static int bixi_panel_on(struct bixi_panel *ctx)
@@ -563,12 +564,13 @@ static int bixi_panel_prepare(struct drm_panel *panel)
 
 	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 
-	/* init_head writes 0x51=0x0000; restore saved brightness after wake. */
+	/* init_head writes 0x51=0x0000; use props.brightness (not get_brightness, which is 0 while blanked). */
 	if (ctx->panel.backlight) {
-		u16 br = backlight_get_brightness(ctx->panel.backlight);
+		u16 br = ctx->panel.backlight->props.brightness ? : BIXI_DEFAULT_BRIGHTNESS;
+		int bret = mipi_dsi_dcs_set_display_brightness_large(ctx->dsi, br);
 
-		if (br)
-			mipi_dsi_dcs_set_display_brightness_large(ctx->dsi, br);
+		dev_info(dev, "prepare done, restore br=%u ret=%d
+", br, bret);
 	}
 
 	return 0;
@@ -584,11 +586,9 @@ static int bixi_panel_disable(struct drm_panel *panel)
 	struct bixi_panel *ctx = to_bixi_panel(panel);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 
-	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 	bixi_panel_send(&dsi_ctx, ctx->desc->off_cmds, ctx->desc->off_cmds_len);
 	mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
-	mipi_dsi_msleep(&dsi_ctx, 10);
-	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	mipi_dsi_msleep(&dsi_ctx, 20);
 
 	return dsi_ctx.accum_err;
 }
@@ -598,10 +598,8 @@ static int bixi_panel_unprepare(struct drm_panel *panel)
 	struct bixi_panel *ctx = to_bixi_panel(panel);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 
-	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 	mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 120);
-	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 	if (dsi_ctx.accum_err)
 		dev_err(&ctx->dsi->dev, "failed to enter sleep mode: %d\n",
 			dsi_ctx.accum_err);
@@ -847,6 +845,8 @@ static int bixi_panel_bl_update_status(struct backlight_device *bl)
 	if (!ctx->panel.prepared)
 		return 0;
 
+	dev_info(&dsi->dev, "bl update=%u (prop=%u power=%u prepared=%d)
+", brightness, bl->props.brightness, bl->props.power, ctx->panel.prepared);
 	return mipi_dsi_dcs_set_display_brightness_large(dsi, brightness);
 }
 
