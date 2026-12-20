@@ -554,7 +554,8 @@ static int mdss_probe(struct platform_device *pdev)
 	 */
 	if (of_device_is_compatible(dev->of_node, "qcom,eliza-mdss") ||
 	    of_device_is_compatible(dev->of_node, "qcom,sm8550-mdss") ||
-	    of_device_is_compatible(dev->of_node, "qcom,sm8475-mdss")) {
+	    of_device_is_compatible(dev->of_node, "qcom,sm8475-mdss") ||
+	    of_machine_is_compatible("xiaomi,bixi")) {
 		dev_pm_genpd_release_boot_on(dev);
 		pm_runtime_get_sync(dev);
 		pm_runtime_put_sync(dev);
