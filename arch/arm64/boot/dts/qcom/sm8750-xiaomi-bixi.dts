@@ -30,7 +30,7 @@
 		#size-cells = <2>;
 		ranges;
 
-		bootargs = "rdinit=/init console=tty0 panic=10 loglevel=7 log_buf_len=2M bootconfig mem_sleep_default=s2idle clk_ignore_unused pd_ignore_unused pcie_aspm=off";
+		bootargs = "rdinit=/init console=tty0 panic=10 loglevel=7 log_buf_len=2M bootconfig mem_sleep_default=s2idle clk_ignore_unused pd_ignore_unused pcie_aspm=off pcie_ports=compat";
 
 		/*
 		 * Stock bootloader shares qcom,sun-mtp / qcom,sunp-mtp compatible.
@@ -242,7 +242,8 @@
 	wcn7860-pmu {
 		compatible = "qcom,wcn7860-pmu";
 
-		pinctrl-0 = <&wlan_en>, <&bt_default>;
+		pinctrl-0 = <&bt_default>, <&sw_ctrl_default>, <&sw_ctrl_wl_cx_default>,
+			    <&wlan_en>, <&wlan_host_sol_default>;
 		pinctrl-names = "default";
 
 		wlan-enable-gpios = <&tlmm 16 GPIO_ACTIVE_HIGH>;
@@ -1142,6 +1143,24 @@
 		pins = "gpio16";
 		function = "gpio";
 		drive-strength = <8>;
+		bias-pull-down;
+	};
+
+	/* Stock bixi cnss pins: SW_CTRL, WL_CX and host_sol. */
+	sw_ctrl_default: sw-ctrl-default-state {
+		pins = "gpio18";
+		function = "wcn_sw_ctrl";
+	};
+
+	sw_ctrl_wl_cx_default: sw-ctrl-wl-cx-default-state {
+		pins = "gpio19";
+		function = "wcn_sw";
+	};
+
+	wlan_host_sol_default: wlan-host-sol-default-state {
+		pins = "gpio202";
+		function = "gpio";
+		drive-strength = <4>;
 		bias-pull-down;
 	};
 	/* Match stock bixi qupv3_se14_4uart_pins: CTS/RX bias-disable, RTS down, TX up. */
