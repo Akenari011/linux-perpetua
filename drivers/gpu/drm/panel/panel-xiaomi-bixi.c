@@ -959,7 +959,14 @@ static int bixi_panel_probe(struct mipi_dsi_device *dsi)
 	if (IS_ERR(ctx->vci))
 		return dev_err_probe(dev, PTR_ERR(ctx->vci), "failed to get vci\n");
 
-	ctx->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_ASIS);
+	/*
+	 * Request the reset line as an output, deasserted (active low).
+	 * GPIOD_ASIS leaves the direction to the bootloader; after a forced
+	 * reboot or a warm resume the pin can be left as an input, so the
+	 * reset pulses in power_on never reach the panel and its first DCS
+	 * commands time out (-110).
+	 */
+	ctx->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
 	if (IS_ERR(ctx->reset_gpio))
 		return dev_err_probe(dev, PTR_ERR(ctx->reset_gpio),
 				     "failed to get reset-gpios\n");
