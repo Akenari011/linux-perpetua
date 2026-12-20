@@ -499,6 +499,20 @@
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
 	};
+
+	/* Stock cnss-peach vdd-wlan-ant-share-supply (pmr_nalojr_l6, 1.776-1.860V -> 8mV steps). */
+	regulators-6 {
+		compatible = "qcom,pmr735d-rpmh-regulators";
+		qcom,pmic-id = "k";
+
+		vreg_l6k_1p8: ldo6 {
+			regulator-name = "vreg_l6k_1p8";
+			regulator-min-microvolt = <1776000>;
+			regulator-max-microvolt = <1864000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-always-on;
+		};
+	};
 };
 
 &pcie0 {
