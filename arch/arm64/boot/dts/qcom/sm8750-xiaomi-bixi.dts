@@ -1167,8 +1167,6 @@
 };
 
 &uart14 {
-	pinctrl-0 = <&qup_uart14_default>, <&qup_uart14_bixi_cts_rts>;
-	pinctrl-names = "default";
 	status = "okay";
 
 	bluetooth {
@@ -1184,7 +1182,8 @@
 
 		/* Avoid HCI_IBS_WAKE_ACK desync & 0x2042 timeout crashing WCN7860 SoC. */
 		qcom,no-inband-sleep;
-		max-speed = <3200000>;
+		/* Match erhai default uart14 pinctrl and run 921600 to stop H4 desync. */
+		max-speed = <921600>;
 	};
 };
 

@@ -15,6 +15,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/regulator/consumer.h>
+#include <linux/workqueue.h>
 
 #include <drm/display/drm_dsc.h>
 #include <drm/display/drm_dsc_helper.h>
@@ -66,6 +67,8 @@ struct bixi_panel {
 	struct regulator *vddd;
 	struct regulator *vci;
 	struct gpio_desc *reset_gpio;
+	struct delayed_work bl_work;
+	u32 seq;
 	u8 dcs_reg;
 	u8 dcs_count;
 };
@@ -532,7 +535,8 @@ static int bixi_panel_prepare(struct drm_panel *panel)
 	struct drm_dsc_picture_parameter_set pps;
 	int ret;
 
-	dev_info(dev, "prepare enter\n");
+	ctx->seq++;
+	dev_info(dev, "prepare enter seq=%u\n", ctx->seq);
 	ret = bixi_panel_power_on(ctx);
 	if (ret) {
 		dev_err(dev, "power_on failed: %d\n", ret);
@@ -572,7 +576,7 @@ static int bixi_panel_prepare(struct drm_panel *panel)
 		u16 br = ctx->panel.backlight->props.brightness ? : BIXI_DEFAULT_BRIGHTNESS;
 		int bret = mipi_dsi_dcs_set_display_brightness_large(ctx->dsi, br);
 
-		dev_info(dev, "prepare done, restore br=%u ret=%d\n", br, bret);
+		dev_info(dev, "prepare done seq=%u br=%u ret=%d\n", ctx->seq, br, bret);
 	}
 
 	return 0;
@@ -583,18 +587,48 @@ err:
 	return ret;
 }
 
+static void bixi_panel_bl_work(struct work_struct *work)
+{
+	struct bixi_panel *ctx = container_of(to_delayed_work(work),
+					      struct bixi_panel, bl_work);
+	u16 br;
+	int ret;
+
+	if (!ctx->panel.prepared || !ctx->panel.backlight)
+		return;
+	/* Stock o8_42_02_0a sets qcom,bl-update-flag = delay_until_first_frame (HS mode). */
+	br = ctx->panel.backlight->props.brightness ? : BIXI_DEFAULT_BRIGHTNESS;
+	ret = mipi_dsi_dcs_set_display_brightness_large(ctx->dsi, br);
+	dev_info(&ctx->dsi->dev, "bl delayed seq=%u br=%u ret=%d\n", ctx->seq, br, ret);
+}
+
+static int bixi_panel_enable(struct drm_panel *panel)
+{
+	struct bixi_panel *ctx = to_bixi_panel(panel);
+
+	if (ctx->panel.backlight) {
+		u16 br = ctx->panel.backlight->props.brightness ? : BIXI_DEFAULT_BRIGHTNESS;
+		int bret = mipi_dsi_dcs_set_display_brightness_large(ctx->dsi, br);
+
+		dev_info(&ctx->dsi->dev, "enable seq=%u br=%u ret=%d\n", ctx->seq, br, bret);
+		schedule_delayed_work(&ctx->bl_work, msecs_to_jiffies(60));
+	}
+	return 0;
+}
+
 static int bixi_panel_disable(struct drm_panel *panel)
 {
 	struct bixi_panel *ctx = to_bixi_panel(panel);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 
+	cancel_delayed_work_sync(&ctx->bl_work);
 	/* Stock o8_42_02_0a prim/sec off-command-state is dsi_lp_mode. */
 	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
-	dev_info(&ctx->dsi->dev, "disable enter\n");
+	dev_info(&ctx->dsi->dev, "disable enter seq=%u\n", ctx->seq);
 	bixi_panel_send(&dsi_ctx, ctx->desc->off_cmds, ctx->desc->off_cmds_len);
 	mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 20);
-	dev_info(&ctx->dsi->dev, "disable exit err=%d\n", dsi_ctx.accum_err);
+	dev_info(&ctx->dsi->dev, "disable exit seq=%u err=%d\n", ctx->seq, dsi_ctx.accum_err);
 
 	return dsi_ctx.accum_err;
 }
@@ -604,8 +638,9 @@ static int bixi_panel_unprepare(struct drm_panel *panel)
 	struct bixi_panel *ctx = to_bixi_panel(panel);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 
+	cancel_delayed_work_sync(&ctx->bl_work);
 	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
-	dev_info(&ctx->dsi->dev, "unprepare enter\n");
+	dev_info(&ctx->dsi->dev, "unprepare enter seq=%u\n", ctx->seq);
 	mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 120);
 	if (dsi_ctx.accum_err)
@@ -614,7 +649,7 @@ static int bixi_panel_unprepare(struct drm_panel *panel)
 
 	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 	bixi_panel_power_off(ctx);
-	dev_info(&ctx->dsi->dev, "unprepare exit\n");
+	dev_info(&ctx->dsi->dev, "unprepare exit seq=%u\n", ctx->seq);
 	return 0;
 }
 
@@ -840,6 +875,7 @@ static void bixi_panel_debugfs_init(struct drm_panel *panel, struct dentry *root
 
 static const struct drm_panel_funcs bixi_panel_funcs = {
 	.prepare = bixi_panel_prepare,
+	.enable = bixi_panel_enable,
 	.disable = bixi_panel_disable,
 	.unprepare = bixi_panel_unprepare,
 	.get_modes = bixi_panel_get_modes,
@@ -915,6 +951,7 @@ static int bixi_panel_probe(struct mipi_dsi_device *dsi)
 	dsi->format = MIPI_DSI_FMT_RGB101010;
 	dsi->mode_flags = MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT;
 
+	INIT_DELAYED_WORK(&ctx->bl_work, bixi_panel_bl_work);
 	ctx->panel.prepare_prev_first = true;
 	ctx->panel.backlight = bixi_panel_create_backlight(dsi);
 	if (IS_ERR(ctx->panel.backlight))
