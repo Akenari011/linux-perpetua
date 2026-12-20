@@ -569,8 +569,7 @@ static int bixi_panel_prepare(struct drm_panel *panel)
 		u16 br = ctx->panel.backlight->props.brightness ? : BIXI_DEFAULT_BRIGHTNESS;
 		int bret = mipi_dsi_dcs_set_display_brightness_large(ctx->dsi, br);
 
-		dev_info(dev, "prepare done, restore br=%u ret=%d
-", br, bret);
+		dev_info(dev, "prepare done, restore br=%u ret=%d\n", br, bret);
 	}
 
 	return 0;
@@ -845,8 +844,7 @@ static int bixi_panel_bl_update_status(struct backlight_device *bl)
 	if (!ctx->panel.prepared)
 		return 0;
 
-	dev_info(&dsi->dev, "bl update=%u (prop=%u power=%u prepared=%d)
-", brightness, bl->props.brightness, bl->props.power, ctx->panel.prepared);
+	dev_info(&dsi->dev, "bl update=%u (prop=%u power=%u prepared=%d)\n", brightness, bl->props.brightness, bl->props.power, ctx->panel.prepared);
 	return mipi_dsi_dcs_set_display_brightness_large(dsi, brightness);
 }
 
