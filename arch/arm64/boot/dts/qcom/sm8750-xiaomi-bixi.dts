@@ -459,7 +459,8 @@
 			regulator-name = "vreg_s3g_1p8";
 			regulator-min-microvolt = <1856000>;
 			regulator-max-microvolt = <2000000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_LPM>;
+			/* Keep WCN7860 RF PA buck in HPM to avoid PM8550VE-G sag/flicker. */
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
 
 		vreg_l3g_1p2: ldo3 {
