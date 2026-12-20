@@ -583,6 +583,13 @@ static int bixi_panel_prepare(struct drm_panel *panel)
 		dev_err(dev, "failed to send PPS: %d\n", ret);
 		goto err;
 	}
+	/*
+	 * The vendor init sequence carries decoder writes (0x91) that do not
+	 * match the stream; the PPS above replaces them.  Let the panel latch
+	 * it before the first compressed frame arrives, otherwise a wake can
+	 * show pink noise until the next frame.
+	 */
+	msleep(30);
 
 	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 
