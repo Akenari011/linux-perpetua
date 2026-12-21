@@ -5,8 +5,10 @@
 
 /dts-v1/;
 
+#include <dt-bindings/firmware/qcom,scm.h>
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/input/linux-event-codes.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
 #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
@@ -172,6 +174,18 @@
 			reg = <0x0 0xfc800000 0x0 0x2b00000>;
 			iommu-addresses = <&mdss 0x0 0xfc800000 0x0 0x2b00000>;
 			no-map;
+		};
+
+		/* The modem keeps its EFS in this region through rmtfs (client 1).
+		 * The stock bootloader leaves it in System RAM between
+		 * hwfence-shmem and tz_merged@d8000000. */
+		rmtfs_mem: rmtfs@d7c00000 {
+			compatible = "qcom,rmtfs-mem";
+			reg = <0x0 0xd7c00000 0x0 0x400000>;
+			no-map;
+
+			qcom,client-id = <1>;
+			qcom,vmid = <QCOM_SCM_VMID_MSS_MSA>;
 		};
 	};
 
@@ -624,10 +638,89 @@
 	status = "okay";
 };
 
+&remoteproc_mpss {
+	firmware-name = "qcom/sm8750/xiaomi/bixi-modem/modem.mdt",
+			"qcom/sm8750/xiaomi/bixi-modem/modem_dtb.mdt";
+
+	status = "okay";
+};
+
 &remoteproc_soccp {
 	firmware-name = "qcom/sm8750/xiaomi/bixi/soccp.mbn";
 
 	status = "okay";
+};
+
+&soc {
+	/*
+	 * IMEM slice the IPA firmware uses for the modem's tables. Stock
+	 * maps 0x14683000..0x14684fff into the IPA SMMU the same way
+	 * (qcom,additional-mapping in the bootloader's tree).
+	 */
+	sram@14683000 {
+		compatible = "mmio-sram";
+		reg = <0x0 0x14683000 0x0 0x2000>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges = <0x0 0x0 0x14683000 0x2000>;
+
+		ipa_modem_tables: modem-tables@0 {
+			reg = <0x0 0x2000>;
+		};
+	};
+
+	/*
+	 * IPA v5.5 at the stock addresses: registers at 0x3f40000 (the
+	 * stock ipa-base 0x3e00000 plus qcom,ipa-cfg-offset 0x140000),
+	 * shared memory at 0x3f50000 and GSI at 0x3e04000. Until a
+	 * qcom,sm8750-ipa data table exists, the sm8550 binding supplies
+	 * the IPA v5.5 configuration.
+	 */
+	ipa: ipa@3f40000 {
+		compatible = "qcom,sm8750-ipa", "qcom,sm8550-ipa";
+
+		iommus = <&apps_smmu 0x4a0 0x0>,
+			 <&apps_smmu 0x4a2 0x0>;
+		reg = <0x0 0x03f40000 0x0 0x10000>,
+		      <0x0 0x03f50000 0x0 0x5000>,
+		      <0x0 0x03e04000 0x0 0xfc000>;
+		reg-names = "ipa-reg",
+			    "ipa-shared",
+			    "gsi";
+
+		interrupts-extended = <&intc GIC_SPI 655 IRQ_TYPE_LEVEL_HIGH>,
+				      <&intc GIC_SPI 432 IRQ_TYPE_LEVEL_HIGH>,
+				      <&ipa_smp2p_in 0 IRQ_TYPE_EDGE_RISING>,
+				      <&ipa_smp2p_in 1 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "ipa",
+				  "gsi",
+				  "ipa-clock-query",
+				  "ipa-setup-ready";
+
+		clocks = <&rpmhcc RPMH_IPA_CLK>;
+		clock-names = "core";
+
+		interconnects = <&aggre2_noc MASTER_IPA QCOM_ICC_TAG_ALWAYS
+				 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ALWAYS>,
+				<&gem_noc MASTER_APPSS_PROC QCOM_ICC_TAG_ACTIVE_ONLY
+				 &config_noc SLAVE_IPA_CFG QCOM_ICC_TAG_ACTIVE_ONLY>;
+		interconnect-names = "memory",
+				     "config";
+
+		qcom,qmp = <&aoss_qmp>;
+
+		qcom,smem-states = <&ipa_smp2p_out 0>,
+				   <&ipa_smp2p_out 1>;
+		qcom,smem-state-names = "ipa-clock-enabled-valid",
+					"ipa-clock-enabled";
+
+		qcom,gsi-loader = "self";
+		memory-region = <&ipa_gsi_mem>;
+		sram = <&ipa_modem_tables>;
+		firmware-name = "qcom/sm8750/xiaomi/bixi/ipa_fws.mdt";
+
+		status = "okay";
+	};
 };
 
 &spmi_bus {
