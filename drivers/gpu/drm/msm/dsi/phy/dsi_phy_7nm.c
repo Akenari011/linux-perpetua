@@ -1176,6 +1176,15 @@ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
 		dev_info(&phy->pdev->dev,
 			 "phy%d: bootloader PLL taken over; handover cleared (pll_on now %d)\n",
 			 phy->id, dsi_phy_hw_v4_0_is_pll_on(phy));
+		/*
+		 * We are about to configure this PHY and its PLL for our own
+		 * mode. Restoring the probe-time bootloader PLL state after
+		 * that overwrites the fresh configuration with whatever rate
+		 * the bootloader happened to use; on bixi that leaves the
+		 * command DMA unable to complete (-110). Drop the saved state
+		 * so the freshly programmed PLL is kept.
+		 */
+		phy->state_saved = false;
 	}
 
 	if (dsi_phy_hw_v4_0_is_pll_on(phy))
