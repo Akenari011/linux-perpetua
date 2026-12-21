@@ -28,7 +28,7 @@
 #include <video/mipi_display.h>
 
 #define BIXI_MAX_BRIGHTNESS	16383
-#define BIXI_DEFAULT_BRIGHTNESS	4095
+#define BIXI_DEFAULT_BRIGHTNESS	16383
 
 enum bixi_panel_variant {
 	BIXI_PANEL_PRIM,
