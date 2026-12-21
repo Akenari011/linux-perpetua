@@ -1166,16 +1166,22 @@ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
 	 * itself and the PHY it clocks, so that stopping it shuts it down.
 	 */
 	if (pll->handover) {
+		bool pll_was_on = dsi_phy_hw_v4_0_is_pll_on(phy);
+
 		pll->handover = false;
-		if (dsi_phy_hw_v4_0_is_pll_on(phy)) {
-			dsi_pll_7nm_take_bias(pll, 1);
-			if (pll->slave)
-				dsi_pll_7nm_take_bias(pll->slave, 1);
-			dsi_pll_7nm_stop(pll);
-		}
+		/*
+		 * Do not trust the bootloader PLL state bit: after a forced
+		 * reboot it can still be running while the register reads 0.
+		 * Stop it unconditionally before programming our own mode, or
+		 * the two states collide and the DSI command DMA hangs (-110).
+		 */
+		dsi_pll_7nm_take_bias(pll, 1);
+		if (pll->slave)
+			dsi_pll_7nm_take_bias(pll->slave, 1);
+		dsi_pll_7nm_stop(pll);
 		dev_info(&phy->pdev->dev,
-			 "phy%d: bootloader PLL taken over; handover cleared (pll_on now %d)\n",
-			 phy->id, dsi_phy_hw_v4_0_is_pll_on(phy));
+			 "phy%d: bootloader PLL was_on=%d; stopped unconditionally (pll_on now %d)\n",
+			 phy->id, pll_was_on, dsi_phy_hw_v4_0_is_pll_on(phy));
 	}
 
 	if (dsi_phy_hw_v4_0_is_pll_on(phy))

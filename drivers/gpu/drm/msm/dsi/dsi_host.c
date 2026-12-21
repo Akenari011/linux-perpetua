@@ -2943,6 +2943,8 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 		 clk_get_rate(msm_host->byte_clk), msm_host->byte_clk_rate,
 		 clk_get_rate(msm_host->pixel_clk), msm_host->pixel_clk_rate,
 		 clk_get_rate(msm_host->esc_clk));
+	dev_info(&msm_host->pdev->dev, "dsi%d power_on path: splash=%d boot_stream=%d\n",
+		 msm_host->id, msm_host->splash, host->boot_stream);
 	if (host->boot_stream) {
 		msm_host->splash = false;
 		dsi_ctrl_take_over(msm_host);
@@ -2958,6 +2960,8 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 		dsi_ctrl_enable(msm_host, phy_shared_timings, phy);
 	}
 
+	/* Let the freshly enabled controller settle before the first DCS write. */
+	usleep_range(2000, 3000);
 	msm_host->power_on = true;
 	mutex_unlock(&msm_host->dev_mutex);
 
