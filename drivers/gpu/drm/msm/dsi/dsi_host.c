@@ -142,6 +142,8 @@ struct msm_dsi_host {
 
 	struct completion dma_comp;
 	struct completion video_comp;
+	/* CMD_DMA_DONE IRQ did not reach us; poll the raw status instead. */
+	bool cmd_dma_poll;
 	struct mutex dev_mutex;
 	struct mutex cmd_mutex;
 	spinlock_t intr_lock; /* Protect interrupt ctrl register */
@@ -1530,12 +1532,36 @@ int dsi_dma_base_get_v2(struct msm_dsi_host *msm_host, uint64_t *dma_base)
 	return 0;
 }
 
+static int dsi_cmd_dma_poll(struct msm_dsi_host *msm_host)
+{
+	int i;
+
+	for (i = 0; i < 2000; i++) {
+		u32 intr;
+		unsigned long flags;
+
+		spin_lock_irqsave(&msm_host->intr_lock, flags);
+		intr = dsi_read(msm_host, REG_DSI_INTR_CTRL);
+		if (intr & DSI_IRQ_CMD_DMA_DONE) {
+			dsi_write(msm_host, REG_DSI_INTR_CTRL, intr);
+			spin_unlock_irqrestore(&msm_host->intr_lock, flags);
+			return 0;
+		}
+		spin_unlock_irqrestore(&msm_host->intr_lock, flags);
+		usleep_range(100, 200);
+	}
+
+	return -ETIMEDOUT;
+}
+
 static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
 {
 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
 	int ret;
 	uint64_t dma_base;
 	bool triggered;
+	u32 intr, status0;
+	unsigned long flags;
 
 	ret = cfg_hnd->ops->dma_base_get(msm_host, &dma_base);
 	if (ret) {
@@ -1556,13 +1582,51 @@ static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
 						msm_host->id, dma_base, len);
 	}
 	if (triggered) {
-		ret = wait_for_completion_timeout(&msm_host->dma_comp,
-					msecs_to_jiffies(200));
-		DBG("ret=%d", ret);
-		if (ret == 0)
-			ret = -ETIMEDOUT;
-		else
-			ret = len;
+		if (msm_host->cmd_dma_poll) {
+			ret = dsi_cmd_dma_poll(msm_host);
+			DBG("poll ret=%d", ret);
+			if (ret)
+				ret = -ETIMEDOUT;
+			else
+				ret = len;
+		} else {
+			ret = wait_for_completion_timeout(&msm_host->dma_comp,
+						msecs_to_jiffies(200));
+			DBG("ret=%d", ret);
+			if (ret == 0)
+				ret = -ETIMEDOUT;
+			else
+				ret = len;
+		}
+		if (ret == -ETIMEDOUT) {
+			spin_lock_irqsave(&msm_host->intr_lock, flags);
+			intr = dsi_read(msm_host, REG_DSI_INTR_CTRL);
+			spin_unlock_irqrestore(&msm_host->intr_lock, flags);
+			status0 = dsi_read(msm_host, REG_DSI_STATUS0);
+			pr_err("dsi%d cmd dma timeout: intr=0x%08x status0=0x%08x ctrl=0x%08x clk_status=0x%08x byte=%lu pixel=%lu\n",
+			       msm_host->id, intr, status0,
+			       dsi_read(msm_host, REG_DSI_CTRL),
+			       dsi_read(msm_host, REG_DSI_CLK_STATUS),
+			       clk_get_rate(msm_host->byte_clk),
+			       clk_get_rate(msm_host->pixel_clk));
+			if (!msm_host->cmd_dma_poll &&
+			    (intr & DSI_IRQ_CMD_DMA_DONE)) {
+				/*
+				 * The controller did finish the command but its
+				 * interrupt never reached us. Reap the raw status,
+				 * switch to polling and let the panel init continue.
+				 */
+				pr_err("dsi%d cmd dma done pending in INTR_CTRL, IRQ lost; reaping\n",
+				       msm_host->id);
+				spin_lock_irqsave(&msm_host->intr_lock, flags);
+				dsi_write(msm_host, REG_DSI_INTR_CTRL, intr);
+				spin_unlock_irqrestore(&msm_host->intr_lock, flags);
+				msm_host->cmd_dma_poll = true;
+				ret = len;
+			} else {
+				ret = -ETIMEDOUT;
+			}
+		}
 	} else {
 		ret = len;
 	}
@@ -2453,6 +2517,24 @@ int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
 		msm_host->dma_cmd_ctrl_restore |
 		DSI_CTRL_CMD_MODE_EN |
 		DSI_CTRL_ENABLE);
+	{
+		u32 intr;
+		unsigned long flags;
+
+		/*
+		 * A completion left over from the bootloader or an earlier
+		 * command must not satisfy this one: reap it before enabling
+		 * the interrupt.
+		 */
+		spin_lock_irqsave(&msm_host->intr_lock, flags);
+		intr = dsi_read(msm_host, REG_DSI_INTR_CTRL);
+		if (intr & DSI_IRQ_CMD_DMA_DONE) {
+			pr_err("dsi%d xfer_prepare: stale CMD_DMA_DONE intr=0x%08x, clearing\n",
+			       msm_host->id, intr);
+			dsi_write(msm_host, REG_DSI_INTR_CTRL, intr);
+		}
+		spin_unlock_irqrestore(&msm_host->intr_lock, flags);
+	}
 	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_CMD_DMA_DONE, 1);
 
 	return 0;
@@ -2854,6 +2936,13 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 	}
 
 	dsi_timing_setup(msm_host, is_bonded_dsi);
+	dev_info(&msm_host->pdev->dev,
+		 "dsi%d power_on: boot_ctrl=0x%08x clk_status=0x%08x byte=%lu (want %lu) pixel=%lu (want %lu) esc=%lu\n",
+		 msm_host->id, dsi_read(msm_host, REG_DSI_CTRL),
+		 dsi_read(msm_host, REG_DSI_CLK_STATUS),
+		 clk_get_rate(msm_host->byte_clk), msm_host->byte_clk_rate,
+		 clk_get_rate(msm_host->pixel_clk), msm_host->pixel_clk_rate,
+		 clk_get_rate(msm_host->esc_clk));
 	if (host->boot_stream) {
 		msm_host->splash = false;
 		dsi_ctrl_take_over(msm_host);
