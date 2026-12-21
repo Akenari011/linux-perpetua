@@ -1573,6 +1573,14 @@ static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
 
 	dsi_wait4video_eng_busy(msm_host);
 
+	/*
+	 * The command was written into a write-combined buffer. Make sure
+	 * those stores are visible to the command DMA before the trigger,
+	 * or the engine can read a stale descriptor and stay busy forever
+	 * with CMD_DMA_DONE never set.
+	 */
+	dma_wmb();
+
 	if (msm_host->in_rx) {
 		/* A read must fire on its own link, sync or not. */
 		msm_dsi_host_cmd_xfer_commit(&msm_host->base, dma_base, len);
