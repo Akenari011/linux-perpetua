@@ -957,6 +957,9 @@
 		/* Stock goodix_ts reports ABS_MT_POSITION_X/Y max 1208x1392 (size = max + 1). */
 		touchscreen-size-x = <1209>;
 		touchscreen-size-y = <1393>;
+		/* Cover touch IC is mounted rotated 180 degrees relative to DSI-2. */
+		touchscreen-inverted-x;
+		touchscreen-inverted-y;
 
 		pinctrl-0 = <&ts_sec_default>;
 		pinctrl-names = "default";
