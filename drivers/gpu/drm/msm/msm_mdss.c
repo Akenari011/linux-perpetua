@@ -12,6 +12,7 @@
 #include <linux/irqdesc.h>
 #include <linux/irqchip/chained_irq.h>
 #include <linux/of_platform.h>
+#include <linux/pci.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
@@ -668,6 +669,34 @@ void msm_mdss_takeover(struct device *dev)
 	msm_mdss = dev_get_drvdata(dev->parent);
 	if (!msm_mdss->takeover_reset)
 		return;
+
+	/*
+	 * Bixi: pcie0_phy shares vreg_l3g_1p2 (1.2 V) with mdss_dsi0 and
+	 * mdss_dsi1. Across 123 logged boots, when PCIe Gen.2 x2 link training
+	 * overlapped dsi0 power_on/prepare, both command DMAs hung (14/16 fail);
+	 * when PCIe finished first, 78/78 succeeded. Wait for WCN7860 PCIe
+	 * (17cb:110e) to enumerate before resetting MDSS and enabling DSI.
+	 */
+	if (IS_ENABLED(CONFIG_PCI) && of_machine_is_compatible("xiaomi,bixi")) {
+		int waited;
+		bool found = false;
+
+		for (waited = 0; waited < 1500; waited += 10) {
+			struct pci_dev *pdev = pci_get_device(0x17cb, 0x110e, NULL);
+
+			if (pdev) {
+				pci_dev_put(pdev);
+				found = true;
+				break;
+			}
+			msleep(10);
+		}
+		if (found)
+			msleep(20);
+		dev_info(msm_mdss->dev,
+			 "bixi: waited %d ms for WCN7860 PCIe before MDSS takeover (%s)\n",
+			 waited, found ? "ready" : "timeout");
+	}
 
 	dev_info(msm_mdss->dev, "takeover: MDSS core reset (assert 20ms, deassert 20ms)\n");
 	reset_control_assert(msm_mdss->takeover_reset);
