@@ -548,7 +548,7 @@ static int bixi_panel_set_brightness(struct bixi_panel *ctx, u16 brightness)
 	ret = mipi_dsi_dcs_write_buffer(ctx->dsi, buf, sizeof(buf));
 	if (lpm)
 		ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
-	return ret;
+	return ret < 0 ? ret : 0;
 }
 
 static int bixi_panel_prepare(struct drm_panel *panel)

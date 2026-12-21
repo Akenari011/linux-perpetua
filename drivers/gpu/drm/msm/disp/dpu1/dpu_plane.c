@@ -58,7 +58,7 @@
 
 #define DEFAULT_REFRESH_RATE	60
 
-static const uint32_t qcom_compressed_supported_formats[] = {
+static const uint32_t qcom_compressed_supported_formats[] __maybe_unused = {
 	DRM_FORMAT_ABGR8888,
 	DRM_FORMAT_ARGB8888,
 	DRM_FORMAT_XBGR8888,
@@ -90,7 +90,6 @@ struct dpu_plane {
 };
 
 static const uint64_t supported_format_modifiers[] = {
-	DRM_FORMAT_MOD_QCOM_COMPRESSED,
 	DRM_FORMAT_MOD_LINEAR,
 	DRM_FORMAT_MOD_INVALID
 };
@@ -1906,15 +1905,17 @@ void dpu_plane_danger_signal_ctrl(struct drm_plane *plane, bool enable)
 static bool dpu_plane_format_mod_supported(struct drm_plane *plane,
 		uint32_t format, uint64_t modifier)
 {
-	struct dpu_kms *dpu_kms = _dpu_plane_get_kms(plane);
-	bool has_no_ubwc = (dpu_kms->mdss->ubwc_enc_version == 0);
-
 	if (modifier == DRM_FORMAT_MOD_LINEAR)
 		return true;
 
-	if (modifier == DRM_FORMAT_MOD_QCOM_COMPRESSED && !has_no_ubwc)
-		return dpu_find_format(format, qcom_compressed_supported_formats,
-				ARRAY_SIZE(qcom_compressed_supported_formats));
+	/*
+	 * Bixi: UBWC scanout is accepted by the atomic check but never
+	 * appears on the panel (the boot console's linear buffer does).
+	 * Refuse the compressed modifier so compositors allocate linear
+	 * scanout buffers until the UBWC path is fixed.
+	 */
+	if (modifier == DRM_FORMAT_MOD_QCOM_COMPRESSED)
+		return false;
 
 	return false;
 }
