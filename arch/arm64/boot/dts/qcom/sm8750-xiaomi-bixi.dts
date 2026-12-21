@@ -960,6 +960,7 @@
 &mdss_dsi0_out {
 	data-lanes = <0 1 2 3>;
 	remote-endpoint = <&bixi_prim_panel_in>;
+	qcom,te-source = "mdp_vsync_p";
 };
 
 &mdss_dsi0_phy {
@@ -998,6 +999,7 @@
 &mdss_dsi1_out {
 	data-lanes = <0 1>;
 	remote-endpoint = <&bixi_sec_panel_in>;
+	qcom,te-source = "mdp_vsync_s";
 };
 
 &mdss_dsi1_phy {

@@ -1563,11 +1563,13 @@ static int dsi_cmd_dma_poll(struct msm_dsi_host *msm_host)
 static int dsi_host_reset_link(struct msm_dsi_host *msm_host)
 {
 	struct msm_dsi_phy_clk_request clk_req = {};
+	u32 old_ctrl;
 	int ret;
 
 	if (!msm_host->phy || !msm_host->power_on)
 		return -EINVAL;
 
+	old_ctrl = dsi_read(msm_host, REG_DSI_CTRL);
 	dev_info(&msm_host->pdev->dev,
 		 "dsi%d: resetting DSI link (host + PHY + PLL) after command DMA timeout\n",
 		 msm_host->id);
@@ -1586,10 +1588,23 @@ static int dsi_host_reset_link(struct msm_dsi_host *msm_host)
 	}
 	ret = msm_dsi_host_power_on(&msm_host->base, &msm_host->shared_timings,
 				    msm_host->is_bonded_dsi, msm_host->phy);
-	if (ret)
+	if (ret) {
 		dev_err(&msm_host->pdev->dev, "dsi%d: host re-enable failed: %d\n",
 			msm_host->id, ret);
-	return ret;
+		return ret;
+	}
+	/*
+	 * msm_dsi_host_power_on() leaves DSI_CTRL_CMD_MODE_EN cleared, so the
+	 * retry transfer after a reset fails with ctrl=0x1f1/0x131 instead of
+	 * 0x1f5/0x135. Restore command mode and re-arm CMD_DMA_DONE IRQ.
+	 */
+	if (old_ctrl & DSI_CTRL_CMD_MODE_EN) {
+		u32 ctrl = dsi_read(msm_host, REG_DSI_CTRL);
+		dsi_write(msm_host, REG_DSI_CTRL, ctrl | DSI_CTRL_CMD_MODE_EN);
+		wmb();
+	}
+	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_CMD_DMA_DONE, 1);
+	return 0;
 }
 
 static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
