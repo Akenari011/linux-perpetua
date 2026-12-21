@@ -55,6 +55,7 @@ struct bixi_panel_desc {
 	u16 slice_width;
 	u16 slice_height;
 	u16 slice_count;
+	u8 dsc_minor;
 	bool bl_lp_mode;
 };
 
@@ -776,6 +777,7 @@ static const struct bixi_panel_desc bixi_prim_desc = {
 	.slice_width = 612,
 	.slice_height = 32,
 	.slice_count = 2,
+	.dsc_minor = 1,
 };
 
 static const struct bixi_panel_desc bixi_sec_desc = {
@@ -796,6 +798,12 @@ static const struct bixi_panel_desc bixi_sec_desc = {
 	.slice_width = 604,
 	.slice_height = 12,
 	.slice_count = 2,
+	/*
+	 * The cover panel follows the stock DSC 1.2 rate-control set.  Its
+	 * 12-line slices still select first_line_bpg_offset=12, so only the
+	 * RC parameters change from the inner panel's 1.1 set.
+	 */
+	.dsc_minor = 2,
 	/* Stock o8_42_02_0a_sec sets qcom,bl-dsc-cmd-state = "dsi_lp_mode". */
 	.bl_lp_mode = true,
 };
@@ -1009,15 +1017,17 @@ static int bixi_panel_probe(struct mipi_dsi_device *dsi)
 		return ret;
 
 	/*
-	 * Stock DT lists DSC 1.2, but the panel 0x91 PPS bytes programmed by
-	 * HyperOS match DSC 1.1 (first_line_bpg_offset=12, nfl=0x0319/
-	 * slice=0x02ce on prim, nfl=0x08bb/slice=0x078e on sec, final=0x10f0).
-	 * Using 1.2 selects first_line_bpg_offset=14 (nfl=0x039d) and causes
-	 * magenta striped DSC decode corruption on hardware.
+	 * Stock DT lists DSC 1.2 for both panels.  The inner panel's 0x91
+	 * vendor PPS matches DSC 1.1 (first_line_bpg_offset=12, nfl=0x0319/
+	 * slice=0x02ce), and 1.2 there selects first_line_bpg_offset=14
+	 * (nfl=0x039d), which shows magenta striped decode corruption.  The
+	 * outer panel's 12-line slices keep first_line_bpg_offset=12 under
+	 * 1.2 (nfl=0x08bb/slice=0x078e), and its decoder needs the 1.2 RC
+	 * parameter set; 1.1 leaves it with magenta stripes.
 	 */
 	dsi->dsc = &ctx->dsc;
 	ctx->dsc.dsc_version_major = 1;
-	ctx->dsc.dsc_version_minor = 1;
+	ctx->dsc.dsc_version_minor = ctx->desc->dsc_minor;
 	ctx->dsc.slice_height = ctx->desc->slice_height;
 	ctx->dsc.slice_width = ctx->desc->slice_width;
 	ctx->dsc.slice_count = ctx->desc->slice_count;
