@@ -185,6 +185,12 @@ struct msm_dsi_host {
 
 	u32 dma_cmd_ctrl_restore;
 
+	/* Set while the link is powered, for a full reset-and-retry. */
+	struct msm_dsi_phy *phy;
+	struct msm_dsi_phy_shared_timings shared_timings;
+	bool is_bonded_dsi;
+	bool link_reset_tried;
+
 	bool registered;
 	bool power_on;
 	/*
@@ -1554,6 +1560,36 @@ static int dsi_cmd_dma_poll(struct msm_dsi_host *msm_host)
 	return -ETIMEDOUT;
 }
 
+static int dsi_host_reset_link(struct msm_dsi_host *msm_host)
+{
+	struct msm_dsi_phy_clk_request clk_req = {};
+	int ret;
+
+	if (!msm_host->phy || !msm_host->power_on)
+		return -EINVAL;
+
+	dev_info(&msm_host->pdev->dev,
+		 "dsi%d: resetting DSI link (host + PHY + PLL) after command DMA timeout\n",
+		 msm_host->id);
+	msm_dsi_host_power_off(&msm_host->base);
+	msm_dsi_phy_disable(msm_host->phy);
+	msm_dsi_host_get_phy_clk_req(&msm_host->base, &clk_req,
+				     msm_host->is_bonded_dsi);
+	ret = msm_dsi_phy_enable(msm_host->phy, &clk_req,
+				 &msm_host->shared_timings);
+	if (ret) {
+		dev_err(&msm_host->pdev->dev, "dsi%d: PHY re-enable failed: %d\n",
+			msm_host->id, ret);
+		return ret;
+	}
+	ret = msm_dsi_host_power_on(&msm_host->base, &msm_host->shared_timings,
+				    msm_host->is_bonded_dsi, msm_host->phy);
+	if (ret)
+		dev_err(&msm_host->pdev->dev, "dsi%d: host re-enable failed: %d\n",
+			msm_host->id, ret);
+	return ret;
+}
+
 static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
 {
 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
@@ -1631,6 +1667,18 @@ static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
 				spin_unlock_irqrestore(&msm_host->intr_lock, flags);
 				msm_host->cmd_dma_poll = true;
 				ret = len;
+			} else if (!msm_host->link_reset_tried) {
+				msm_host->link_reset_tried = true;
+				pr_err("dsi%d cmd dma timeout; full DSI link reset and retry once\n",
+				       msm_host->id);
+				ret = dsi_host_reset_link(msm_host);
+				if (!ret) {
+					ret = dsi_cmd_dma_tx(msm_host, len);
+					return ret;
+				}
+				pr_err("dsi%d link reset failed: %d\n",
+				       msm_host->id, ret);
+				ret = -ETIMEDOUT;
 			} else {
 				ret = -ETIMEDOUT;
 			}
@@ -2971,6 +3019,9 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 	/* Let the freshly enabled controller settle before the first DCS write. */
 	usleep_range(2000, 3000);
 	msm_host->power_on = true;
+	msm_host->phy = phy;
+	msm_host->shared_timings = *phy_shared_timings;
+	msm_host->is_bonded_dsi = is_bonded_dsi;
 	mutex_unlock(&msm_host->dev_mutex);
 
 	return 0;
