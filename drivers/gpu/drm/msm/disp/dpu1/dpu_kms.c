@@ -1080,7 +1080,7 @@ static bool dpu_kms_take_over(struct msm_kms *kms)
 	struct dpu_kms *dpu_kms = to_dpu_kms(kms);
 	struct device *dev = &dpu_kms->pdev->dev;
 	const struct dpu_mdss_cfg *cat = of_device_get_match_data(dev);
-	bool ctl = false, intf = false;
+	bool ctl = false, intf = false, stream = false;
 	int i;
 
 	/* The registers are read before runtime PM can power this device. */
@@ -1092,10 +1092,21 @@ static bool dpu_kms_take_over(struct msm_kms *kms)
 	for (i = 0; i < cat->intf_count; i++)
 		intf |= cat->intf[i].type == INTF_DSI &&
 			dpu_hw_intf_boot_running(&cat->intf[i], dpu_kms->mmio);
+	for (i = 0; i < MSM_DSI_CONTROLLER_COUNT; i++)
+		stream |= kms->dsi[i] && msm_dsi_boot_stream(kms->dsi[i]);
 
 	pm_runtime_put(dev->parent);
 
-	if (!ctl || !intf)
+	/*
+	 * A command-mode splash can leave a control path and a DSI timing
+	 * engine active without any video stream the DSI host can hold.
+	 * Taking that over skips the MDSS core reset and leaves the first
+	 * command-mode DCS writes timing out (-110); only take over when a
+	 * DSI host actually holds the bootloader's video stream.
+	 */
+	dev_info(dev, "boot display takeover: ctl=%d intf=%d dsi_boot_stream=%d\n",
+		 ctl, intf, stream);
+	if (!ctl || !intf || !stream)
 		return false;
 
 	for (i = 0; i < dpu_kms->num_paths; i++)
