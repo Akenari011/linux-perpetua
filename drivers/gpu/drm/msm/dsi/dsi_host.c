@@ -2391,7 +2391,14 @@ int msm_dsi_host_register(struct mipi_dsi_host *host)
 		 * Before the registration: it can probe the panel, bind the
 		 * display and power the link on before it returns.
 		 */
-		msm_host->splash = true;
+		/*
+		 * Bixi's bootloader splash is command mode, not a video stream we
+		 * can take over; keeping the splash guard skips the PHY and
+		 * controller resets on some boots, leaving command DMA busy
+		 * (-110) at the first panel DCS write. Let the link come up
+		 * freshly reset instead.
+		 */
+		msm_host->splash = !of_machine_is_compatible("xiaomi,bixi");
 		ret = mipi_dsi_host_register(host);
 		if (ret) {
 			msm_host->splash = false;
