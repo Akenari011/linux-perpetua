@@ -1571,6 +1571,8 @@ static int dsi_host_reset_link(struct msm_dsi_host *msm_host)
 	dev_info(&msm_host->pdev->dev,
 		 "dsi%d: resetting DSI link (host + PHY + PLL) after command DMA timeout\n",
 		 msm_host->id);
+	/* Preserve the current PLL setup so re-enable restores a locked PLL. */
+	msm_dsi_phy_pll_save_state(msm_host->phy);
 	msm_dsi_host_power_off(&msm_host->base);
 	msm_dsi_phy_disable(msm_host->phy);
 	msm_dsi_host_get_phy_clk_req(&msm_host->base, &clk_req,
@@ -2797,16 +2799,30 @@ void msm_dsi_host_set_phy_mode(struct mipi_dsi_host *host,
 void msm_dsi_host_reset_phy(struct mipi_dsi_host *host)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	int ret;
 
 	DBG("");
 	if (msm_host->splash)
 		return;
+	/*
+	 * The DSI controller's bus clocks are off until the host resumes, and
+	 * the PHY reset register is in that controller. Without resuming first
+	 * the reset write is ignored and the bootloader's PHY lane state
+	 * survives, which later leaves the command DMA stuck busy.
+	 */
+	ret = pm_runtime_resume_and_get(&msm_host->pdev->dev);
+	if (ret) {
+		dev_err(&msm_host->pdev->dev, "dsi%d: resume for PHY reset failed: %d\n",
+			msm_host->id, ret);
+		return;
+	}
 	dsi_write(msm_host, REG_DSI_PHY_RESET, DSI_PHY_RESET_RESET);
 	/* Make sure fully reset */
 	wmb();
 	udelay(1000);
 	dsi_write(msm_host, REG_DSI_PHY_RESET, 0);
 	udelay(100);
+	pm_runtime_put(&msm_host->pdev->dev);
 }
 
 void msm_dsi_host_get_phy_clk_req(struct mipi_dsi_host *host,
