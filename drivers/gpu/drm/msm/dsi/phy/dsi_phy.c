@@ -5,6 +5,7 @@
 
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <dt-bindings/phy/phy.h>
@@ -13,6 +14,8 @@
 
 #define S_DIV_ROUND_UP(n, d)	\
 	(((n) >= 0) ? (((n) + (d) - 1) / (d)) : (((n) - (d) + 1) / (d)))
+
+static bool bixi_phy_rail_cycled;
 
 static inline s32 linear_inter(s32 tmax, s32 tmin, s32 percent,
 				s32 min_result, bool even)
@@ -771,6 +774,26 @@ int msm_dsi_phy_enable(struct msm_dsi_phy *phy,
 		DRM_DEV_ERROR(dev, "%s: resume failed, %d\n",
 			__func__, ret);
 		goto res_en_fail;
+	}
+
+	/*
+	 * Bixi: the bootloader leaves the DSI PHY supply (vdds, shared by both
+	 * PHYs) on.  A forced reboot can then carry stale PHY state into the
+	 * kernel, and both command DMAs hang with CMD_DMA_DONE never set.  Power
+	 * cycle the shared rail once on the first enable so each boot starts
+	 * from a clean PHY.
+	 */
+	if (of_machine_is_compatible("xiaomi,bixi") && !bixi_phy_rail_cycled &&
+	    phy->cfg->num_regulators > 0) {
+		struct regulator *supply = phy->supplies[0].consumer;
+		bool was_on = regulator_is_enabled(supply);
+
+		bixi_phy_rail_cycled = true;
+		dev_info(dev, "bixi: DSI PHY supply %s was %s; power-cycling\n",
+			 phy->supplies[0].supply, was_on ? "on" : "off");
+		if (was_on)
+			regulator_force_disable(supply);
+		msleep(30);
 	}
 
 	ret = regulator_bulk_enable(phy->cfg->num_regulators, phy->supplies);
