@@ -532,12 +532,19 @@ static int bixi_panel_on(struct bixi_panel *ctx)
 
 static int bixi_panel_set_brightness(struct bixi_panel *ctx, u16 brightness)
 {
+	u8 buf[3] = { MIPI_DCS_SET_DISPLAY_BRIGHTNESS, brightness >> 8, brightness & 0xff };
 	bool lpm = ctx->desc->bl_lp_mode;
 	int ret;
 
 	if (lpm)
 		ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
-	ret = mipi_dsi_dcs_set_display_brightness_large(ctx->dsi, brightness);
+	/*
+	 * The stock panel sequences write 0x51 as a DCS long write (0x39), and
+	 * the cover panel takes it in LP mode.  A short 0x15 write of the two
+	 * brightness bytes is silently ignored by that panel, leaving its DBV
+	 * at the zero written during init and the screen dark.
+	 */
+	ret = mipi_dsi_dcs_write_buffer(ctx->dsi, buf, sizeof(buf));
 	if (lpm)
 		ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 	return ret;
@@ -919,7 +926,12 @@ static int bixi_panel_bl_update_status(struct backlight_device *bl)
 		return 0;
 
 	dev_info(&dsi->dev, "bl update=%u (prop=%u power=%u prepared=%d)\n", brightness, bl->props.brightness, bl->props.power, ctx->panel.prepared);
-	return bixi_panel_set_brightness(ctx, brightness);
+	{
+		int ret = bixi_panel_set_brightness(ctx, brightness);
+		if (ret < 0)
+			dev_err(&dsi->dev, "bl update=%u failed: %d\n", brightness, ret);
+		return ret;
+	}
 }
 
 static const struct backlight_ops bixi_panel_bl_ops = {
