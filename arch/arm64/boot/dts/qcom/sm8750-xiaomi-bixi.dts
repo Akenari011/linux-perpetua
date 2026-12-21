@@ -95,6 +95,20 @@
 		};
 	};
 
+	/* Goodix GF3626 side capacitive sensor. Its SPI bus belongs to QTEE and
+	 * the signed gfbixi TA drives the sensor; Linux only powers the 3.3 V
+	 * rail (stock pm_humu_l9), pulses reset (TLMM 111, active low) and takes
+	 * the rising-edge interrupt (TLMM 85, pull-down, as stock mi_fp). */
+	fingerprint {
+		compatible = "goodix,gf3626";
+		reset-gpios = <&tlmm 111 GPIO_ACTIVE_LOW>;
+		interrupt-gpios = <&tlmm 85 GPIO_ACTIVE_HIGH>;
+		vdd-supply = <&vreg_l9b_3p3>;
+
+		pinctrl-0 = <&fingerprint_reset_default>, <&fingerprint_irq_default>;
+		pinctrl-names = "default";
+	};
+
 	vph_pwr: vph-pwr-regulator {
 		compatible = "regulator-fixed";
 
@@ -338,6 +352,14 @@
 			regulator-name = "vreg_l8b_3p0";
 			regulator-min-microvolt = <3000000>;
 			regulator-max-microvolt = <3000000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* Stock pm_humu_l9: the fingerprint sensor's 3.3 V supply. */
+		vreg_l9b_3p3: ldo9 {
+			regulator-name = "vreg_l9b_3p3";
+			regulator-min-microvolt = <3300000>;
+			regulator-max-microvolt = <3300000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
 
@@ -959,6 +981,20 @@
 
 &tlmm {
 	gpio-reserved-ranges = <36 4>, <48 4>, <74 1>;
+
+	fingerprint_reset_default: fingerprint-reset-default-state {
+		pins = "gpio111";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	fingerprint_irq_default: fingerprint-irq-default-state {
+		pins = "gpio85";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
 
 	disp_prim_reset_active: disp-prim-reset-active-state {
 		pins = "gpio117";
