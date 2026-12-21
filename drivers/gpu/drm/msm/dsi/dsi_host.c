@@ -2368,6 +2368,13 @@ void msm_dsi_host_end_boot_stream(struct mipi_dsi_host *host)
 		return;
 
 	dsi_ctrl_disable(msm_host);
+	/*
+	 * The bootloader's splash ends with its stream.  The next power-on must
+	 * reset the controller and PHY instead of taking over stale state;
+	 * otherwise the first command-mode DCS writes can time out (-110).
+	 */
+	msm_host->splash = false;
+	dev_info(&msm_host->pdev->dev, "boot stream ended; resetting link on power-on\n");
 	msm_dsi_host_drop_boot_stream(host);
 }
 
