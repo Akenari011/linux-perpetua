@@ -669,6 +669,7 @@ void msm_mdss_takeover(struct device *dev)
 	if (!msm_mdss->takeover_reset)
 		return;
 
+	dev_info(msm_mdss->dev, "takeover: MDSS core reset (assert 20ms, deassert 20ms)\n");
 	reset_control_assert(msm_mdss->takeover_reset);
 	/* As msm_mdss_reset(): held about a frame. */
 	msleep(20);

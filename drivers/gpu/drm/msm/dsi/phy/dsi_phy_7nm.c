@@ -703,6 +703,12 @@ static int dsi_7nm_pll_restore_state(struct msm_dsi_phy *phy)
 	u32 val;
 	int ret;
 
+	dev_info(&pll_7nm->phy->pdev->dev,
+		 "pll%d restore: outdiv=%u bit=%u pix=%u mux=%u vco=%llu\n",
+		 pll_7nm->phy->id, cached->pll_out_div, cached->bit_clk_div,
+		 cached->pix_clk_div, cached->pll_mux,
+		 (unsigned long long)pll_7nm->vco_current_rate);
+
 	val = readl(pll_7nm->phy->pll_base + REG_DSI_7nm_PHY_PLL_PLL_OUTDIV_RATE);
 	val &= ~0x3;
 	val |= cached->pll_out_div;
@@ -936,6 +942,15 @@ static int dsi_pll_7nm_init(struct msm_dsi_phy *phy)
 	if (!dsi_pll_7nm_vco_recalc_rate(&pll_7nm->clk_hw, VCO_REF_CLK_RATE))
 		pll_7nm->vco_current_rate = pll_7nm->phy->cfg->min_pll_rate;
 
+	dev_info(&pdev->dev,
+		 "pll%d init: cached outdiv=%u bit=%u pix=%u mux=%u vco=%llu state_saved=%d\n",
+		 phy->id, pll_7nm->cached_state.pll_out_div,
+		 pll_7nm->cached_state.bit_clk_div,
+		 pll_7nm->cached_state.pix_clk_div,
+		 pll_7nm->cached_state.pll_mux,
+		 (unsigned long long)pll_7nm->vco_current_rate,
+		 phy->state_saved);
+
 	return 0;
 }
 
@@ -1127,6 +1142,14 @@ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
 	}
 	dsi_7nm_phy_load_boot_timing(phy, clk_req);
 
+	dev_info(&phy->pdev->dev,
+		 "phy%d enable: usecase=%d handover=%d boot_stream=%d pll_on=%d state_saved=%d cached[outdiv=%u bit=%u pix=%u mux=%u vco=%llu]\n",
+		 phy->id, phy->usecase, pll->handover, clk_req->boot_stream,
+		 dsi_phy_hw_v4_0_is_pll_on(phy), phy->state_saved,
+		 pll->cached_state.pll_out_div, pll->cached_state.bit_clk_div,
+		 pll->cached_state.pix_clk_div, pll->cached_state.pll_mux,
+		 (unsigned long long)pll->vco_current_rate);
+
 	/*
 	 * The host takes over the video stream the bootloader started: the PHY
 	 * and its PLL carry it and stay as they run.
@@ -1150,6 +1173,9 @@ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
 				dsi_pll_7nm_take_bias(pll->slave, 1);
 			dsi_pll_7nm_stop(pll);
 		}
+		dev_info(&phy->pdev->dev,
+			 "phy%d: bootloader PLL taken over; handover cleared (pll_on now %d)\n",
+			 phy->id, dsi_phy_hw_v4_0_is_pll_on(phy));
 	}
 
 	if (dsi_phy_hw_v4_0_is_pll_on(phy))
