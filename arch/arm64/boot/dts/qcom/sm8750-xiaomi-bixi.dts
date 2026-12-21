@@ -1069,6 +1069,10 @@
 		vddio-supply = <&vreg_ts_sec_vddio>;
 		avdd-supply = <&vreg_l14b_3p3>;
 
+		/* Stock goodix_ts reports ABS_MT_POSITION_X/Y max 1208x1392 (size = max + 1). */
+		touchscreen-size-x = <1209>;
+		touchscreen-size-y = <1393>;
+
 		pinctrl-0 = <&ts_sec_default>;
 		pinctrl-names = "default";
 	};
