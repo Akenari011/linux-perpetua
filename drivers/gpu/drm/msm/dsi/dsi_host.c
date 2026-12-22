@@ -1573,13 +1573,16 @@ static int dsi_host_reset_link(struct msm_dsi_host *msm_host)
 	dev_info(&msm_host->pdev->dev,
 		 "dsi%d: resetting DSI link (host + PHY + PLL) after command DMA timeout\n",
 		 msm_host->id);
-	/* Preserve the current PLL setup so re-enable restores a locked PLL. */
-	msm_dsi_phy_pll_save_state(msm_host->phy);
+	/* On bixi, do not save/restore a potentially stuck PLL state across reset. */
+	if (!of_machine_is_compatible("xiaomi,bixi"))
+		msm_dsi_phy_pll_save_state(msm_host->phy);
 	msm_dsi_host_power_off(&msm_host->base);
 	/* Stop the PLL before disabling the PHY to avoid dirty-PLL lockups. */
 	msm_dsi_phy_stop_pll(msm_host->phy);
 	msm_dsi_phy_disable(msm_host->phy);
 	msm_dsi_phy_request_rail_cycle(msm_host->phy);
+	/* Pulse PHY_RESET with bus clocks active to clear stale lane state. */
+	msm_dsi_host_reset_phy(&msm_host->base);
 	msm_dsi_host_get_phy_clk_req(&msm_host->base, &clk_req,
 				     msm_host->is_bonded_dsi);
 	ret = msm_dsi_phy_enable(msm_host->phy, &clk_req,
@@ -1667,10 +1670,14 @@ static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
 			intr = dsi_read(msm_host, REG_DSI_INTR_CTRL);
 			spin_unlock_irqrestore(&msm_host->intr_lock, flags);
 			status0 = dsi_read(msm_host, REG_DSI_STATUS0);
-			pr_err("dsi%d cmd dma timeout: intr=0x%08x status0=0x%08x ctrl=0x%08x clk_status=0x%08x byte=%lu pixel=%lu\n",
+			pr_err("dsi%d cmd dma timeout: intr=0x%08x status0=0x%08x fifo=0x%08x ctrl=0x%08x clk_status=0x%08x dma=0x%08x len=%u phy_rst=0x%08x byte=%lu pixel=%lu\n",
 			       msm_host->id, intr, status0,
+			       dsi_read(msm_host, REG_DSI_FIFO_STATUS),
 			       dsi_read(msm_host, REG_DSI_CTRL),
 			       dsi_read(msm_host, REG_DSI_CLK_STATUS),
+			       dsi_read(msm_host, REG_DSI_DMA_BASE),
+			       dsi_read(msm_host, REG_DSI_DMA_LEN),
+			       dsi_read(msm_host, REG_DSI_PHY_RESET),
 			       clk_get_rate(msm_host->byte_clk),
 			       clk_get_rate(msm_host->pixel_clk));
 			if (!msm_host->cmd_dma_poll &&

@@ -875,8 +875,10 @@ void msm_dsi_phy_stop_pll(struct msm_dsi_phy *phy)
 
 void msm_dsi_phy_request_rail_cycle(struct msm_dsi_phy *phy)
 {
-	if (phy && of_machine_is_compatible("xiaomi,bixi"))
+	if (phy && of_machine_is_compatible("xiaomi,bixi")) {
 		bixi_phy_rail_cycled = false;
+		phy->state_saved = false;
+	}
 }
 
 void msm_dsi_phy_pll_save_state(struct msm_dsi_phy *phy)
