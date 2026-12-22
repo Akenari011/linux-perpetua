@@ -539,6 +539,29 @@ static int mdss_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	int ret;
 
+	/*
+	 * Bixi: pcie0_phy shares vreg_l3g_1p2 with mdss_dsi0/dsi1. Defer the
+	 * entire MDSS probe until WCN7860 PCIe (17cb:110e) has enumerated so
+	 * neither MDSS init nor the boot power cycle overlaps PCIe training.
+	 */
+	if (IS_ENABLED(CONFIG_PCI) && of_machine_is_compatible("xiaomi,bixi")) {
+		static unsigned long defer_deadline;
+		struct pci_dev *pci = pci_get_device(0x17cb, 0x110e, NULL);
+
+		if (pci) {
+			pci_dev_put(pci);
+			dev_info(dev, "bixi: WCN7860 PCIe ready before mdss_probe\n");
+		} else {
+			if (!defer_deadline)
+				defer_deadline = jiffies + 10 * HZ;
+			if (time_before(jiffies, defer_deadline)) {
+				dev_info_once(dev, "bixi: deferring mdss_probe for WCN7860 PCIe\n");
+				return -EPROBE_DEFER;
+			}
+			dev_warn(dev, "bixi: WCN7860 PCIe still absent after 10s; proceeding with mdss_probe\n");
+		}
+	}
+
 	mdss = msm_mdss_init(pdev, is_mdp5);
 	if (IS_ERR(mdss))
 		return PTR_ERR(mdss);
