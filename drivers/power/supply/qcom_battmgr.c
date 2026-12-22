@@ -1339,6 +1339,10 @@ static int qcom_battmgr_bat_get(struct qcom_battmgr *battmgr,
 		     READ_ONCE(battmgr->threshold_hold)) &&
 		    val->intval == POWER_SUPPLY_STATUS_CHARGING)
 			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
+		if (of_machine_is_compatible("xiaomi,bixi") &&
+		    val->intval == POWER_SUPPLY_STATUS_CHARGING &&
+		    battmgr->status.current_now < 0)
+			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_TYPE:
 		val->intval = battmgr->info.charge_type;
