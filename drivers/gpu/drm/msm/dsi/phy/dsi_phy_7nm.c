@@ -1751,6 +1751,14 @@ const struct msm_dsi_phy_cfg dsi_phy_4nm_8650_cfgs = {
 	.quirks = DSI_PHY_7NM_QUIRK_V5_2,
 };
 
+static void dsi_7nm_phy_stop_pll(struct msm_dsi_phy *phy)
+{
+	struct dsi_pll_7nm *pll = phy->pll_data;
+
+	if (pll)
+		dsi_pll_7nm_stop(pll);
+}
+
 const struct msm_dsi_phy_cfg dsi_phy_3nm_8750_cfgs = {
 	.has_phy_lane = true,
 	.regulator_data = dsi_phy_7nm_98000uA_regulators,
@@ -1758,6 +1766,7 @@ const struct msm_dsi_phy_cfg dsi_phy_3nm_8750_cfgs = {
 	.ops = {
 		.enable = dsi_7nm_phy_enable,
 		.disable = dsi_7nm_phy_disable,
+		.stop_pll = dsi_7nm_phy_stop_pll,
 		.pll_init = dsi_pll_7nm_init,
 		.save_pll_state = dsi_7nm_pll_save_state,
 		.restore_pll_state = dsi_7nm_pll_restore_state,

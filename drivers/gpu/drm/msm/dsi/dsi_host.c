@@ -1576,7 +1576,10 @@ static int dsi_host_reset_link(struct msm_dsi_host *msm_host)
 	/* Preserve the current PLL setup so re-enable restores a locked PLL. */
 	msm_dsi_phy_pll_save_state(msm_host->phy);
 	msm_dsi_host_power_off(&msm_host->base);
+	/* Stop the PLL before disabling the PHY to avoid dirty-PLL lockups. */
+	msm_dsi_phy_stop_pll(msm_host->phy);
 	msm_dsi_phy_disable(msm_host->phy);
+	msm_dsi_phy_request_rail_cycle(msm_host->phy);
 	msm_dsi_host_get_phy_clk_req(&msm_host->base, &clk_req,
 				     msm_host->is_bonded_dsi);
 	ret = msm_dsi_phy_enable(msm_host->phy, &clk_req,

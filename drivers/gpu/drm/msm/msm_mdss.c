@@ -692,7 +692,7 @@ void msm_mdss_takeover(struct device *dev)
 			msleep(10);
 		}
 		if (found)
-			msleep(20);
+			msleep(120);
 		dev_info(msm_mdss->dev,
 			 "bixi: waited %d ms for WCN7860 PCIe before MDSS takeover (%s)\n",
 			 waited, found ? "ready" : "timeout");
