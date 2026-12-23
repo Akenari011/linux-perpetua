@@ -5,6 +5,7 @@
 
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
@@ -15,7 +16,13 @@
 #define S_DIV_ROUND_UP(n, d)	\
 	(((n) >= 0) ? (((n) + (d) - 1) / (d)) : (((n) - (d) + 1) / (d)))
 
+/*
+ * Bixi's two DSI PHYs share one vdds rail (vreg_l3i_0p88).  Protect the
+ * one-shot power cycle and the number of PHYs using the rail.
+ */
+static DEFINE_MUTEX(bixi_phy_rail_lock);
 static bool bixi_phy_rail_cycled;
+static unsigned int bixi_phy_users;
 
 static inline s32 linear_inter(s32 tmax, s32 tmin, s32 percent,
 				s32 min_result, bool even)
@@ -757,17 +764,76 @@ void __exit msm_dsi_phy_driver_unregister(void)
 	platform_driver_unregister(&dsi_phy_platform_driver);
 }
 
+/*
+ * Bixi: the bootloader leaves the shared DSI PHY supply (vdds, used by both
+ * PHYs) on.  A forced reboot can then carry stale PHY state into the kernel,
+ * so cycle the rail once per boot before the first PHY is configured.
+ *
+ * Never regulator_force_disable() a shared supply: the other panel's PHY may
+ * be enabled.  A balanced disable/enable pair only drops the output when this
+ * consumer is the last user; when the other PHY holds it, the rail stays up.
+ * The cycle is skipped if another PHY is already enabled or is being enabled
+ * concurrently, and it is never re-triggered by a link reset.
+ */
+static int bixi_phy_rail_cycle_once(struct msm_dsi_phy *phy, bool was_on)
+{
+	struct device *dev = &phy->pdev->dev;
+	struct regulator *supply = phy->supplies[0].consumer;
+	int ret;
+
+	mutex_lock(&bixi_phy_rail_lock);
+	if (bixi_phy_rail_cycled || bixi_phy_users > 1) {
+		mutex_unlock(&bixi_phy_rail_lock);
+		return 0;
+	}
+	bixi_phy_rail_cycled = true;
+	if (!was_on) {
+		mutex_unlock(&bixi_phy_rail_lock);
+		return 0;
+	}
+
+	ret = regulator_disable(supply);
+	if (ret) {
+		mutex_unlock(&bixi_phy_rail_lock);
+		dev_warn(dev, "bixi: cannot cycle DSI PHY supply %s: %d\n",
+			 phy->supplies[0].supply, ret);
+		return 0;
+	}
+	msleep(30);
+	ret = regulator_enable(supply);
+	mutex_unlock(&bixi_phy_rail_lock);
+	if (ret) {
+		dev_err(dev, "bixi: failed to re-enable DSI PHY supply %s: %d\n",
+			phy->supplies[0].supply, ret);
+		return ret;
+	}
+
+	dev_info(dev, "bixi: DSI PHY supply %s was on; cycled once before first enable\n",
+		 phy->supplies[0].supply);
+	return 0;
+}
+
 int msm_dsi_phy_enable(struct msm_dsi_phy *phy,
 			struct msm_dsi_phy_clk_request *clk_req,
 			struct msm_dsi_phy_shared_timings *shared_timings)
 {
 	struct device *dev;
+	bool rail_was_on = false;
+	bool cycle_rail = false;
 	int ret;
 
 	if (!phy || !phy->cfg->ops.enable)
 		return -EINVAL;
 
 	dev = &phy->pdev->dev;
+
+	/* Idempotent: do not take a second regulator or PM reference. */
+	if (phy->enabled) {
+		dev_dbg(dev, "%s: PHY already enabled\n", __func__);
+		memcpy(shared_timings, &phy->timing.shared_timings,
+		       sizeof(*shared_timings));
+		return 0;
+	}
 
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret) {
@@ -776,24 +842,15 @@ int msm_dsi_phy_enable(struct msm_dsi_phy *phy,
 		goto res_en_fail;
 	}
 
-	/*
-	 * Bixi: the bootloader leaves the DSI PHY supply (vdds, shared by both
-	 * PHYs) on.  A forced reboot can then carry stale PHY state into the
-	 * kernel, and both command DMAs hang with CMD_DMA_DONE never set.  Power
-	 * cycle the shared rail once on the first enable so each boot starts
-	 * from a clean PHY.
-	 */
-	if (of_machine_is_compatible("xiaomi,bixi") && !bixi_phy_rail_cycled &&
-	    phy->cfg->num_regulators > 0) {
-		struct regulator *supply = phy->supplies[0].consumer;
-		bool was_on = regulator_is_enabled(supply);
+	mutex_lock(&bixi_phy_rail_lock);
+	bixi_phy_users++;
+	mutex_unlock(&bixi_phy_rail_lock);
 
-		bixi_phy_rail_cycled = true;
-		dev_info(dev, "bixi: DSI PHY supply %s was %s; power-cycling\n",
-			 phy->supplies[0].supply, was_on ? "on" : "off");
-		if (was_on)
-			regulator_force_disable(supply);
-		msleep(30);
+	if (of_machine_is_compatible("xiaomi,bixi") &&
+	    phy->cfg->num_regulators > 0) {
+		rail_was_on = regulator_is_enabled(phy->supplies[0].consumer) > 0;
+		/* Taking over a running bootloader stream: keep its rail up. */
+		cycle_rail = !(clk_req && clk_req->boot_stream);
 	}
 
 	ret = regulator_bulk_enable(phy->cfg->num_regulators, phy->supplies);
@@ -801,6 +858,12 @@ int msm_dsi_phy_enable(struct msm_dsi_phy *phy,
 		DRM_DEV_ERROR(dev, "%s: regulator enable failed, %d\n",
 			__func__, ret);
 		goto reg_en_fail;
+	}
+
+	if (cycle_rail) {
+		ret = bixi_phy_rail_cycle_once(phy, rail_was_on);
+		if (ret)
+			goto rail_cycle_fail;
 	}
 
 	ret = phy->cfg->ops.enable(phy, clk_req);
@@ -811,6 +874,10 @@ int msm_dsi_phy_enable(struct msm_dsi_phy *phy,
 
 	memcpy(shared_timings, &phy->timing.shared_timings,
 	       sizeof(*shared_timings));
+
+	mutex_lock(&bixi_phy_rail_lock);
+	phy->enabled = true;
+	mutex_unlock(&bixi_phy_rail_lock);
 
 	/*
 	 * Resetting DSI PHY silently changes its PLL registers to reset status,
@@ -823,18 +890,21 @@ int msm_dsi_phy_enable(struct msm_dsi_phy *phy,
 		if (ret) {
 			DRM_DEV_ERROR(dev, "%s: failed to restore phy state, %d\n",
 				__func__, ret);
-			goto pll_restor_fail;
+			msm_dsi_phy_disable(phy);
+			return ret;
 		}
 	}
 
 	return 0;
 
-pll_restor_fail:
-	if (phy->cfg->ops.disable)
-		phy->cfg->ops.disable(phy);
 phy_en_fail:
 	regulator_bulk_disable(phy->cfg->num_regulators, phy->supplies);
 reg_en_fail:
+rail_cycle_fail:
+	mutex_lock(&bixi_phy_rail_lock);
+	if (bixi_phy_users)
+		bixi_phy_users--;
+	mutex_unlock(&bixi_phy_rail_lock);
 	pm_runtime_put(dev);
 res_en_fail:
 	return ret;
@@ -842,13 +912,27 @@ res_en_fail:
 
 void msm_dsi_phy_disable(struct msm_dsi_phy *phy)
 {
-	if (!phy || !phy->cfg->ops.disable)
+	if (!phy)
 		return;
 
-	phy->cfg->ops.disable(phy);
+	mutex_lock(&bixi_phy_rail_lock);
+	if (!phy->enabled) {
+		mutex_unlock(&bixi_phy_rail_lock);
+		return;
+	}
+	phy->enabled = false;
+	mutex_unlock(&bixi_phy_rail_lock);
+
+	if (phy->cfg->ops.disable)
+		phy->cfg->ops.disable(phy);
 
 	regulator_bulk_disable(phy->cfg->num_regulators, phy->supplies);
 	pm_runtime_put(&phy->pdev->dev);
+
+	mutex_lock(&bixi_phy_rail_lock);
+	if (bixi_phy_users)
+		bixi_phy_users--;
+	mutex_unlock(&bixi_phy_rail_lock);
 }
 
 void msm_dsi_phy_set_usecase(struct msm_dsi_phy *phy,
@@ -869,19 +953,25 @@ bool msm_dsi_phy_set_continuous_clock(struct msm_dsi_phy *phy, bool enable)
 
 void msm_dsi_phy_stop_pll(struct msm_dsi_phy *phy)
 {
-	if (phy && phy->cfg->ops.stop_pll)
-		phy->cfg->ops.stop_pll(phy);
+	if (!phy || !phy->enabled || !phy->cfg->ops.stop_pll)
+		return;
+
+	phy->cfg->ops.stop_pll(phy);
 }
 
+/*
+ * A link reset must not power-cycle the shared rail: the other panel's PHY
+ * may be enabled.  The rail is cycled at most once per boot on the first
+ * enable; after a link reset the rail is already off (or held by the other
+ * PHY), so only the stale PLL state is dropped here.
+ */
 void msm_dsi_phy_request_rail_cycle(struct msm_dsi_phy *phy)
 {
-	if (phy && of_machine_is_compatible("xiaomi,bixi")) {
-		bixi_phy_rail_cycled = false;
+	if (phy && of_machine_is_compatible("xiaomi,bixi"))
 		phy->state_saved = false;
-	}
 }
 
-void msm_dsi_phy_pll_save_state(struct msm_dsi_phy *phy)
+static void __msm_dsi_phy_pll_save_state(struct msm_dsi_phy *phy)
 {
 	if (phy->cfg->ops.save_pll_state) {
 		phy->cfg->ops.save_pll_state(phy);
@@ -889,9 +979,32 @@ void msm_dsi_phy_pll_save_state(struct msm_dsi_phy *phy)
 	}
 }
 
+/*
+ * Probe-time save of the bootloader PLL state for the handover paths; the
+ * PHY has not been enabled by the driver yet, so this is not the runtime
+ * save path below.
+ */
+void msm_dsi_phy_pll_save_boot_state(struct msm_dsi_phy *phy)
+{
+	if (phy)
+		__msm_dsi_phy_pll_save_state(phy);
+}
+
+void msm_dsi_phy_pll_save_state(struct msm_dsi_phy *phy)
+{
+	/* Do not touch registers of a powered-down PHY. */
+	if (!phy || !phy->enabled)
+		return;
+
+	__msm_dsi_phy_pll_save_state(phy);
+}
+
 int msm_dsi_phy_pll_restore_state(struct msm_dsi_phy *phy)
 {
 	int ret;
+
+	if (!phy || !phy->enabled)
+		return 0;
 
 	if (phy->cfg->ops.restore_pll_state && phy->state_saved) {
 		ret = phy->cfg->ops.restore_pll_state(phy);

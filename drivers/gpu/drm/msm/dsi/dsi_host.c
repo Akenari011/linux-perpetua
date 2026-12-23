@@ -34,6 +34,23 @@
 
 #define DSI_RESET_TOGGLE_DELAY_MS 20
 
+/* CMD_DMA_DONE wait budget for a command transfer. */
+#define DSI_CMD_DMA_WAIT_MS	200
+/* Polling fallback after a lost CMD_DMA_DONE interrupt: bounded. */
+#define DSI_CMD_DMA_POLL_TRIES	2000
+#define DSI_CMD_DMA_POLL_CMDS	8
+
+/*
+ * Status bits in DSI_INTR_CTRL: bit 0 of each pair, with the enable mask in
+ * the next bit. They are write-1-to-clear while the mask bits are read/write,
+ * so a write acknowledging one status bit must keep 0 in the other status
+ * bits and preserve the mask bits, or it would clear pending VIDEO_DONE or
+ * ERROR interrupts without handling them.
+ */
+#define DSI_IRQ_STATUS_BITS	(DSI_IRQ_CMD_DMA_DONE | DSI_IRQ_CMD_MDP_DONE | \
+				 DSI_IRQ_VIDEO_DONE | DSI_IRQ_BTA_DONE | \
+				 DSI_IRQ_ERROR)
+
 static int dsi_populate_dsc_params(struct msm_dsi_host *msm_host, struct drm_dsc_config *dsc);
 
 static int dsi_get_version(const void __iomem *base, u32 *major, u32 *minor)
@@ -142,8 +159,11 @@ struct msm_dsi_host {
 
 	struct completion dma_comp;
 	struct completion video_comp;
-	/* CMD_DMA_DONE IRQ did not reach us; poll the raw status instead. */
-	bool cmd_dma_poll;
+	/*
+	 * Transfers still left to poll for CMD_DMA_DONE after its interrupt
+	 * was seen lost. Bounded, and cleared once an IRQ is delivered again.
+	 */
+	u8 cmd_dma_poll_left;
 	struct mutex dev_mutex;
 	struct mutex cmd_mutex;
 	spinlock_t intr_lock; /* Protect interrupt ctrl register */
@@ -189,7 +209,14 @@ struct msm_dsi_host {
 	struct msm_dsi_phy *phy;
 	struct msm_dsi_phy_shared_timings shared_timings;
 	bool is_bonded_dsi;
+	/* One link reset is allowed per normal power-on. */
 	bool link_reset_tried;
+	/* The last link reset failed and left the host powered off. */
+	bool link_reset_failed;
+	/* reset_link() is re-powering the host: keep the allowance used. */
+	bool link_reset_in_progress;
+	/* xfer_prepare() holds a link clock and pm_runtime reference. */
+	bool xfer_clk_held;
 
 	bool registered;
 	bool power_on;
@@ -810,6 +837,11 @@ static void dsi_intr_ctrl(struct msm_dsi_host *msm_host, u32 mask, int enable)
 
 	spin_lock_irqsave(&msm_host->intr_lock, flags);
 	intr = dsi_read(msm_host, REG_DSI_INTR_CTRL);
+	/*
+	 * Keep 0 in the status bits: writing their value back would
+	 * acknowledge pending interrupts the handler has not seen yet.
+	 */
+	intr &= ~DSI_IRQ_STATUS_BITS;
 
 	if (enable)
 		intr |= mask;
@@ -820,6 +852,27 @@ static void dsi_intr_ctrl(struct msm_dsi_host *msm_host, u32 mask, int enable)
 
 	dsi_write(msm_host, REG_DSI_INTR_CTRL, intr);
 	spin_unlock_irqrestore(&msm_host->intr_lock, flags);
+}
+
+/*
+ * Acknowledge the given status bits, leaving the enable mask bits and every
+ * other pending status bit alone. Caller holds intr_lock.
+ */
+static void dsi_intr_ack_locked(struct msm_dsi_host *msm_host, u32 status)
+{
+	u32 intr = dsi_read(msm_host, REG_DSI_INTR_CTRL);
+
+	dsi_write(msm_host, REG_DSI_INTR_CTRL,
+		  (intr & ~DSI_IRQ_STATUS_BITS) | (status & DSI_IRQ_STATUS_BITS));
+}
+
+/*
+ * Acknowledge all pending status bits, e.g. a bootloader's, without touching
+ * the enable mask bits. Caller holds intr_lock.
+ */
+static void dsi_intr_ack_all_locked(struct msm_dsi_host *msm_host)
+{
+	dsi_intr_ack_locked(msm_host, DSI_IRQ_STATUS_BITS);
 }
 
 static inline enum dsi_traffic_mode dsi_get_traffic_mode(const u32 mode_flags)
@@ -1298,6 +1351,16 @@ static void dsi_wait4video_done(struct msm_dsi_host *msm_host)
 {
 	u32 ret = 0;
 	struct device *dev = &msm_host->pdev->dev;
+	unsigned long flags;
+
+	/*
+	 * A VIDEO_DONE status left pending while its mask was off would
+	 * satisfy this wait immediately once the mask is enabled.
+	 */
+	spin_lock_irqsave(&msm_host->intr_lock, flags);
+	if (dsi_read(msm_host, REG_DSI_INTR_CTRL) & DSI_IRQ_VIDEO_DONE)
+		dsi_intr_ack_locked(msm_host, DSI_IRQ_VIDEO_DONE);
+	spin_unlock_irqrestore(&msm_host->intr_lock, flags);
 
 	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_VIDEO_DONE, 1);
 
@@ -1538,18 +1601,29 @@ int dsi_dma_base_get_v2(struct msm_dsi_host *msm_host, uint64_t *dma_base)
 	return 0;
 }
 
-static int dsi_cmd_dma_poll(struct msm_dsi_host *msm_host)
+static int dsi_cmd_dma_poll(struct msm_dsi_host *msm_host, bool *irq_seen)
 {
 	int i;
 
-	for (i = 0; i < 2000; i++) {
+	*irq_seen = false;
+	for (i = 0; i < DSI_CMD_DMA_POLL_TRIES; i++) {
 		u32 intr;
 		unsigned long flags;
+
+		/*
+		 * The IRQ handler may have reaped the status and completed the
+		 * transfer since the last look; honour that instead of waiting
+		 * for a status bit that is already cleared.
+		 */
+		if (try_wait_for_completion(&msm_host->dma_comp)) {
+			*irq_seen = true;
+			return 0;
+		}
 
 		spin_lock_irqsave(&msm_host->intr_lock, flags);
 		intr = dsi_read(msm_host, REG_DSI_INTR_CTRL);
 		if (intr & DSI_IRQ_CMD_DMA_DONE) {
-			dsi_write(msm_host, REG_DSI_INTR_CTRL, intr);
+			dsi_intr_ack_locked(msm_host, DSI_IRQ_CMD_DMA_DONE);
 			spin_unlock_irqrestore(&msm_host->intr_lock, flags);
 			return 0;
 		}
@@ -1569,16 +1643,34 @@ static int dsi_host_reset_link(struct msm_dsi_host *msm_host)
 	if (!msm_host->phy || !msm_host->power_on)
 		return -EINVAL;
 
+	/*
+	 * The manager keeps this IRQ enabled while the link is on. Mask it
+	 * before touching clocks and wait for a handler already running, so
+	 * neither the IRQ nor the error work it queued can access the
+	 * controller while it is powered down. enable_irq() below restores
+	 * the manager's count on every path.
+	 */
+	disable_irq(msm_host->irq);
+	cancel_work_sync(&msm_host->err_work);
+
 	old_ctrl = dsi_read(msm_host, REG_DSI_CTRL);
 	dev_info(&msm_host->pdev->dev,
 		 "dsi%d: resetting DSI link (host + PHY + PLL) after command DMA timeout\n",
 		 msm_host->id);
-	/* On bixi, do not save/restore a potentially stuck PLL state across reset. */
-	if (!of_machine_is_compatible("xiaomi,bixi"))
-		msm_dsi_phy_pll_save_state(msm_host->phy);
+	/*
+	 * The transfer still holds the link clock and pm_runtime reference
+	 * taken in xfer_prepare(). Release it here, before powering off, so
+	 * the last link clock is disabled through the clock framework and its
+	 * unprepare stops the PLL. Stopping the PLL behind the clock
+	 * framework's back would leave it thinking the PLL clock is still
+	 * enabled, so the re-enable would never start the PLL again.
+	 */
+	if (msm_host->xfer_clk_held) {
+		msm_host->cfg_hnd->ops->link_clk_disable(msm_host);
+		pm_runtime_put(&msm_host->pdev->dev);
+		msm_host->xfer_clk_held = false;
+	}
 	msm_dsi_host_power_off(&msm_host->base);
-	/* Stop the PLL before disabling the PHY to avoid dirty-PLL lockups. */
-	msm_dsi_phy_stop_pll(msm_host->phy);
 	msm_dsi_phy_disable(msm_host->phy);
 	msm_dsi_phy_request_rail_cycle(msm_host->phy);
 	/* Pulse PHY_RESET with bus clocks active to clear stale lane state. */
@@ -1590,19 +1682,27 @@ static int dsi_host_reset_link(struct msm_dsi_host *msm_host)
 	if (ret) {
 		dev_err(&msm_host->pdev->dev, "dsi%d: PHY re-enable failed: %d\n",
 			msm_host->id, ret);
-		return ret;
+		goto out_enable_irq;
 	}
+	msm_host->link_reset_in_progress = true;
 	ret = msm_dsi_host_power_on(&msm_host->base, &msm_host->shared_timings,
 				    msm_host->is_bonded_dsi, msm_host->phy);
+	msm_host->link_reset_in_progress = false;
 	if (ret) {
 		dev_err(&msm_host->pdev->dev, "dsi%d: host re-enable failed: %d\n",
 			msm_host->id, ret);
-		return ret;
+		/*
+		 * Leave the link fully off, so teardown and the next transfer
+		 * start from a known state. The PHY layer keeps disable
+		 * idempotent for the manager's teardown.
+		 */
+		msm_dsi_phy_disable(msm_host->phy);
+		goto out_enable_irq;
 	}
 	/*
-	 * msm_dsi_host_power_on() leaves DSI_CTRL_CMD_MODE_EN cleared, so the
-	 * retry transfer after a reset fails with ctrl=0x1f1/0x131 instead of
-	 * 0x1f5/0x135. Restore command mode and re-arm CMD_DMA_DONE IRQ.
+	 * msm_dsi_host_power_on() leaves DSI_CTRL_CMD_MODE_EN cleared. Restore
+	 * command mode for the panel's next DCS write on the fresh link and
+	 * re-arm the CMD_DMA_DONE interrupt.
 	 */
 	if (old_ctrl & DSI_CTRL_CMD_MODE_EN) {
 		u32 ctrl = dsi_read(msm_host, REG_DSI_CTRL);
@@ -1610,17 +1710,21 @@ static int dsi_host_reset_link(struct msm_dsi_host *msm_host)
 		wmb();
 	}
 	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_CMD_DMA_DONE, 1);
-	return 0;
+	ret = 0;
+
+out_enable_irq:
+	enable_irq(msm_host->irq);
+	return ret;
 }
 
 static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
 {
 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
-	int ret;
 	uint64_t dma_base;
-	bool triggered;
+	bool triggered, poll;
 	u32 intr, status0;
 	unsigned long flags;
+	int ret;
 
 	ret = cfg_hnd->ops->dma_base_get(msm_host, &dma_base);
 	if (ret) {
@@ -1648,73 +1752,106 @@ static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
 		triggered = msm_dsi_manager_cmd_xfer_trigger(
 						msm_host->id, dma_base, len);
 	}
-	if (triggered) {
-		if (msm_host->cmd_dma_poll) {
-			ret = dsi_cmd_dma_poll(msm_host);
-			DBG("poll ret=%d", ret);
-			if (ret)
-				ret = -ETIMEDOUT;
-			else
-				ret = len;
-		} else {
-			ret = wait_for_completion_timeout(&msm_host->dma_comp,
-						msecs_to_jiffies(200));
-			DBG("ret=%d", ret);
-			if (ret == 0)
-				ret = -ETIMEDOUT;
-			else
-				ret = len;
-		}
-		if (ret == -ETIMEDOUT) {
-			spin_lock_irqsave(&msm_host->intr_lock, flags);
-			intr = dsi_read(msm_host, REG_DSI_INTR_CTRL);
-			spin_unlock_irqrestore(&msm_host->intr_lock, flags);
-			status0 = dsi_read(msm_host, REG_DSI_STATUS0);
-			pr_err("dsi%d cmd dma timeout: intr=0x%08x status0=0x%08x fifo=0x%08x ctrl=0x%08x clk_status=0x%08x dma=0x%08x len=%u phy_rst=0x%08x byte=%lu pixel=%lu\n",
-			       msm_host->id, intr, status0,
-			       dsi_read(msm_host, REG_DSI_FIFO_STATUS),
-			       dsi_read(msm_host, REG_DSI_CTRL),
-			       dsi_read(msm_host, REG_DSI_CLK_STATUS),
-			       dsi_read(msm_host, REG_DSI_DMA_BASE),
-			       dsi_read(msm_host, REG_DSI_DMA_LEN),
-			       dsi_read(msm_host, REG_DSI_PHY_RESET),
-			       clk_get_rate(msm_host->byte_clk),
-			       clk_get_rate(msm_host->pixel_clk));
-			if (!msm_host->cmd_dma_poll &&
-			    (intr & DSI_IRQ_CMD_DMA_DONE)) {
-				/*
-				 * The controller did finish the command but its
-				 * interrupt never reached us. Reap the raw status,
-				 * switch to polling and let the panel init continue.
-				 */
-				pr_err("dsi%d cmd dma done pending in INTR_CTRL, IRQ lost; reaping\n",
-				       msm_host->id);
-				spin_lock_irqsave(&msm_host->intr_lock, flags);
-				dsi_write(msm_host, REG_DSI_INTR_CTRL, intr);
-				spin_unlock_irqrestore(&msm_host->intr_lock, flags);
-				msm_host->cmd_dma_poll = true;
-				ret = len;
-			} else if (!msm_host->link_reset_tried) {
-				msm_host->link_reset_tried = true;
-				pr_err("dsi%d cmd dma timeout; full DSI link reset and retry once\n",
-				       msm_host->id);
-				ret = dsi_host_reset_link(msm_host);
-				if (!ret) {
-					ret = dsi_cmd_dma_tx(msm_host, len);
-					return ret;
-				}
-				pr_err("dsi%d link reset failed: %d\n",
-				       msm_host->id, ret);
-				ret = -ETIMEDOUT;
-			} else {
-				ret = -ETIMEDOUT;
-			}
-		}
-	} else {
-		ret = len;
-	}
+	if (!triggered)
+		return len;
 
-	return ret;
+	/*
+	 * Poll only for a bounded number of transfers after an interrupt was
+	 * lost, and fall back to interrupts as soon as one is delivered
+	 * again: a permanently stuck poll would turn every later command
+	 * into a busy wait.
+	 */
+	poll = msm_host->cmd_dma_poll_left > 0;
+	if (poll)
+		msm_host->cmd_dma_poll_left--;
+
+	if (poll) {
+		bool irq_seen;
+
+		ret = dsi_cmd_dma_poll(msm_host, &irq_seen);
+		if (irq_seen)
+			msm_host->cmd_dma_poll_left = 0;
+		DBG("poll ret=%d irq=%d", ret, irq_seen);
+		if (ret)
+			ret = -ETIMEDOUT;
+		else
+			ret = len;
+	} else {
+		ret = wait_for_completion_timeout(&msm_host->dma_comp,
+					msecs_to_jiffies(DSI_CMD_DMA_WAIT_MS));
+		DBG("ret=%d", ret);
+		if (ret == 0)
+			ret = -ETIMEDOUT;
+		else
+			ret = len;
+	}
+	if (ret != -ETIMEDOUT)
+		return ret;
+
+	/*
+	 * The controller may have finished while its interrupt did not reach
+	 * us: reap the raw status under the same lock the handler uses, so a
+	 * completion delivered by the handler is not missed here. Only
+	 * CMD_DMA_DONE is acknowledged; other pending status bits stay for
+	 * the handler.
+	 */
+	spin_lock_irqsave(&msm_host->intr_lock, flags);
+	if (try_wait_for_completion(&msm_host->dma_comp)) {
+		spin_unlock_irqrestore(&msm_host->intr_lock, flags);
+		return len;
+	}
+	intr = dsi_read(msm_host, REG_DSI_INTR_CTRL);
+	if (intr & DSI_IRQ_CMD_DMA_DONE) {
+		dsi_intr_ack_locked(msm_host, DSI_IRQ_CMD_DMA_DONE);
+		spin_unlock_irqrestore(&msm_host->intr_lock, flags);
+		if (!poll) {
+			pr_err("dsi%d cmd dma done pending in INTR_CTRL, IRQ lost; reaping, polling next %d commands\n",
+			       msm_host->id, DSI_CMD_DMA_POLL_CMDS);
+			msm_host->cmd_dma_poll_left = DSI_CMD_DMA_POLL_CMDS;
+		} else {
+			pr_err("dsi%d cmd dma done pending in INTR_CTRL after poll; reaping\n",
+			       msm_host->id);
+		}
+		return len;
+	}
+	spin_unlock_irqrestore(&msm_host->intr_lock, flags);
+
+	/* The handler may have completed just after we looked. */
+	if (try_wait_for_completion(&msm_host->dma_comp))
+		return len;
+
+	status0 = dsi_read(msm_host, REG_DSI_STATUS0);
+	pr_err("dsi%d cmd dma timeout: intr=0x%08x status0=0x%08x fifo=0x%08x ctrl=0x%08x clk_status=0x%08x dma=0x%08x len=%u phy_rst=0x%08x byte=%lu pixel=%lu\n",
+	       msm_host->id, intr, status0,
+	       dsi_read(msm_host, REG_DSI_FIFO_STATUS),
+	       dsi_read(msm_host, REG_DSI_CTRL),
+	       dsi_read(msm_host, REG_DSI_CLK_STATUS),
+	       dsi_read(msm_host, REG_DSI_DMA_BASE),
+	       dsi_read(msm_host, REG_DSI_DMA_LEN),
+	       dsi_read(msm_host, REG_DSI_PHY_RESET),
+	       clk_get_rate(msm_host->byte_clk),
+	       clk_get_rate(msm_host->pixel_clk));
+
+	/*
+	 * One full link reset per normal power-on, for bixi's independent
+	 * links only. A bonded pair shares PHYs/clocks, and other machines
+	 * keep the plain timeout return. The panel re-runs its whole init on
+	 * the fresh link; the command is not retried here.
+	 */
+	if (msm_host->link_reset_tried || msm_host->is_bonded_dsi ||
+	    !of_machine_is_compatible("xiaomi,bixi"))
+		return -ETIMEDOUT;
+
+	msm_host->link_reset_tried = true;
+	pr_err("dsi%d cmd dma timeout; full DSI link reset\n", msm_host->id);
+	ret = dsi_host_reset_link(msm_host);
+	if (ret) {
+		msm_host->link_reset_failed = true;
+		pr_err("dsi%d link reset failed: %d\n", msm_host->id, ret);
+	} else {
+		msm_host->link_reset_failed = false;
+	}
+	return -ETIMEDOUT;
 }
 
 static int dsi_cmd_dma_rx(struct msm_dsi_host *msm_host,
@@ -1817,6 +1954,15 @@ static void dsi_err_worker(struct work_struct *work)
 	u32 status = msm_host->err_work_state;
 
 	pr_err_ratelimited("%s: status=%x\n", __func__, status);
+	/*
+	 * A failed link reset can leave the host powered off while this work
+	 * is still queued: do not touch its registers then. The next
+	 * power-on reprograms the error interrupt mask.
+	 */
+	if (!msm_host->power_on) {
+		msm_host->err_work_state = 0;
+		return;
+	}
 	if (status & DSI_ERR_STATE_MDP_FIFO_UNDERFLOW)
 		dsi_sw_reset(msm_host);
 
@@ -1931,12 +2077,19 @@ static irqreturn_t dsi_host_irq(int irq, void *ptr)
 	u32 isr;
 	unsigned long flags;
 
-	if (!msm_host->ctrl_base)
+	if (!msm_host->ctrl_base || !msm_host->power_on)
 		return IRQ_HANDLED;
 
 	spin_lock_irqsave(&msm_host->intr_lock, flags);
 	isr = dsi_read(msm_host, REG_DSI_INTR_CTRL);
 	dsi_write(msm_host, REG_DSI_INTR_CTRL, isr);
+	/*
+	 * Complete under the same lock the poll and timeout paths take to
+	 * read the status: they either see the raw status bit before this
+	 * handler clears it, or they see the completion after it.
+	 */
+	if (isr & DSI_IRQ_CMD_DMA_DONE)
+		complete(&msm_host->dma_comp);
 	spin_unlock_irqrestore(&msm_host->intr_lock, flags);
 
 	DBG("isr=0x%x, id=%d", isr, msm_host->id);
@@ -1946,9 +2099,6 @@ static irqreturn_t dsi_host_irq(int irq, void *ptr)
 
 	if (isr & DSI_IRQ_VIDEO_DONE)
 		complete(&msm_host->video_comp);
-
-	if (isr & DSI_IRQ_CMD_DMA_DONE)
-		complete(&msm_host->dma_comp);
 
 	return IRQ_HANDLED;
 }
@@ -2015,16 +2165,90 @@ static int dsi_host_detach(struct mipi_dsi_host *host,
 	return 0;
 }
 
+/*
+ * A failed link reset leaves the host powered off while the display is still
+ * enabled and the panel is being initialised. On bixi's independent links,
+ * bring PHY and host back once so the panel's next init attempt can run
+ * instead of touching registers of a powered-off controller. Any later
+ * failure waits for the next full modeset.
+ */
+static int dsi_host_recover_link(struct msm_dsi_host *msm_host)
+{
+	struct msm_dsi_phy_clk_request clk_req = {};
+	int ret;
+
+	if (!msm_host->link_reset_failed ||
+	    !of_machine_is_compatible("xiaomi,bixi") ||
+	    msm_host->is_bonded_dsi || !msm_host->enabled || !msm_host->phy)
+		return -EINVAL;
+
+	/* One recovery attempt per failed reset. */
+	msm_host->link_reset_failed = false;
+	dev_info(&msm_host->pdev->dev,
+		 "dsi%d: re-powering link left off by a failed reset\n",
+		 msm_host->id);
+
+	/*
+	 * The manager keeps this IRQ enabled while the link is on. Mask it
+	 * and drain any queued error work: power_on() arms the ERROR interrupt
+	 * while the power_on flag is still false, and the handler bails out on
+	 * that flag without acknowledging the level IRQ, so it would be
+	 * raised again and again. enable_irq() below restores the manager's
+	 * count on every path.
+	 */
+	disable_irq(msm_host->irq);
+	cancel_work_sync(&msm_host->err_work);
+
+	msm_dsi_host_get_phy_clk_req(&msm_host->base, &clk_req,
+				     msm_host->is_bonded_dsi);
+	ret = msm_dsi_phy_enable(msm_host->phy, &clk_req,
+				 &msm_host->shared_timings);
+	if (ret) {
+		dev_err(&msm_host->pdev->dev, "dsi%d: PHY recovery failed: %d\n",
+			msm_host->id, ret);
+		goto out_enable_irq;
+	}
+	/*
+	 * Re-powering after the failed reset is not a fresh power-on cycle:
+	 * keep the one-reset allowance spent so a timeout on the recovered
+	 * link waits for the next normal power-on instead of resetting again.
+	 */
+	msm_host->link_reset_in_progress = true;
+	ret = msm_dsi_host_power_on(&msm_host->base, &msm_host->shared_timings,
+				    msm_host->is_bonded_dsi, msm_host->phy);
+	msm_host->link_reset_in_progress = false;
+	if (ret) {
+		dev_err(&msm_host->pdev->dev, "dsi%d: host recovery failed: %d\n",
+			msm_host->id, ret);
+		msm_dsi_phy_disable(msm_host->phy);
+		goto out_enable_irq;
+	}
+	dsi_op_mode_config(msm_host,
+			   !!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO), true);
+	ret = 0;
+
+out_enable_irq:
+	enable_irq(msm_host->irq);
+	return ret;
+}
+
 static ssize_t dsi_host_transfer(struct mipi_dsi_host *host,
 					const struct mipi_dsi_msg *msg)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 	int ret;
 
-	if (!msg || !msm_host->power_on)
+	if (!msg)
 		return -EINVAL;
 
 	mutex_lock(&msm_host->cmd_mutex);
+	if (!msm_host->power_on) {
+		ret = dsi_host_recover_link(msm_host);
+		if (ret) {
+			mutex_unlock(&msm_host->cmd_mutex);
+			return ret;
+		}
+	}
 	ret = msm_dsi_manager_cmd_xfer(msm_host->id, msg);
 	mutex_unlock(&msm_host->cmd_mutex);
 
@@ -2575,6 +2799,7 @@ int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
+	int ret;
 
 	/* TODO: make sure dsi_cmd_mdp is idle.
 	 * Since DSI6G v1.2.0, we can set DSI_TRIG_CTRL.BLOCK_DMA_WITHIN_FRAME
@@ -2586,9 +2811,23 @@ int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
 	 * mdss interrupt is generated in mdp core clock domain
 	 * mdp clock need to be enabled to receive dsi interrupt
 	 */
-	pm_runtime_get_sync(&msm_host->pdev->dev);
-	cfg_hnd->ops->link_clk_set_rate(msm_host);
-	cfg_hnd->ops->link_clk_enable(msm_host);
+	ret = pm_runtime_resume_and_get(&msm_host->pdev->dev);
+	if (ret < 0) {
+		dev_err(&msm_host->pdev->dev, "dsi%d: xfer resume failed: %d\n",
+			msm_host->id, ret);
+		return ret;
+	}
+	ret = cfg_hnd->ops->link_clk_set_rate(msm_host);
+	if (!ret)
+		ret = cfg_hnd->ops->link_clk_enable(msm_host);
+	if (ret) {
+		dev_err(&msm_host->pdev->dev,
+			"dsi%d: xfer link clock enable failed: %d\n",
+			msm_host->id, ret);
+		pm_runtime_put(&msm_host->pdev->dev);
+		return ret;
+	}
+	msm_host->xfer_clk_held = true;
 
 	/* TODO: vote for bus bandwidth */
 
@@ -2614,7 +2853,7 @@ int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
 		if (intr & DSI_IRQ_CMD_DMA_DONE) {
 			pr_err("dsi%d xfer_prepare: stale CMD_DMA_DONE intr=0x%08x, clearing\n",
 			       msm_host->id, intr);
-			dsi_write(msm_host, REG_DSI_INTR_CTRL, intr);
+			dsi_intr_ack_locked(msm_host, DSI_IRQ_CMD_DMA_DONE);
 		}
 		spin_unlock_irqrestore(&msm_host->intr_lock, flags);
 	}
@@ -2629,6 +2868,16 @@ void msm_dsi_host_xfer_restore(struct mipi_dsi_host *host,
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
 
+	/*
+	 * A failed link reset leaves the host powered off: do not touch its
+	 * registers then. That path already released the transfer's link
+	 * clock and pm_runtime reference.
+	 */
+	if (!msm_host->power_on) {
+		msm_host->xfer_clk_held = false;
+		return;
+	}
+
 	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_CMD_DMA_DONE, 0);
 	dsi_write(msm_host, REG_DSI_CTRL, msm_host->dma_cmd_ctrl_restore);
 
@@ -2637,8 +2886,15 @@ void msm_dsi_host_xfer_restore(struct mipi_dsi_host *host,
 
 	/* TODO: unvote for bus bandwidth */
 
-	cfg_hnd->ops->link_clk_disable(msm_host);
-	pm_runtime_put(&msm_host->pdev->dev);
+	/*
+	 * After a successful link reset, power_on() holds the link clocks and
+	 * the transfer's own reference was already dropped by the reset.
+	 */
+	if (msm_host->xfer_clk_held) {
+		cfg_hnd->ops->link_clk_disable(msm_host);
+		pm_runtime_put(&msm_host->pdev->dev);
+		msm_host->xfer_clk_held = false;
+	}
 }
 
 int msm_dsi_host_cmd_tx(struct mipi_dsi_host *host,
@@ -2915,6 +3171,10 @@ int msm_dsi_host_enable(struct mipi_dsi_host *host)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 
+	/* The controller registers are not accessible while powered off. */
+	if (!msm_host->power_on)
+		return -EINVAL;
+
 	dsi_op_mode_config(msm_host,
 		!!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO), true);
 
@@ -2936,6 +3196,13 @@ int msm_dsi_host_disable(struct mipi_dsi_host *host)
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 
 	msm_host->enabled = false;
+	/*
+	 * A failed link reset leaves the host powered off: skip the register
+	 * writes, they would target a controller without power or clocks.
+	 */
+	if (!msm_host->power_on)
+		return 0;
+
 	dsi_op_mode_config(msm_host,
 		!!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO), false);
 
@@ -2969,6 +3236,8 @@ static void msm_dsi_sfpb_config(struct msm_dsi_host *msm_host, bool enable)
  */
 static void dsi_ctrl_take_over(struct msm_dsi_host *msm_host)
 {
+	unsigned long flags;
+
 	dsi_write(msm_host, REG_DSI_CMD_DMA_CTRL,
 			DSI_CMD_DMA_CTRL_FROM_FRAME_BUFFER |
 			DSI_CMD_DMA_CTRL_LOW_POWER);
@@ -2986,6 +3255,11 @@ static void dsi_ctrl_take_over(struct msm_dsi_host *msm_host)
 	/* allow only ack-err-status to generate interrupt */
 	dsi_write(msm_host, REG_DSI_ERR_INT_MASK0, 0x13ff3fe0);
 
+	/* Drop any interrupt status the bootloader left pending. */
+	spin_lock_irqsave(&msm_host->intr_lock, flags);
+	dsi_intr_ack_all_locked(msm_host);
+	spin_unlock_irqrestore(&msm_host->intr_lock, flags);
+
 	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_ERROR, 1);
 }
 
@@ -2996,11 +3270,23 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
 	int ret = 0;
+	unsigned long flags;
 
 	mutex_lock(&msm_host->dev_mutex);
 	if (msm_host->power_on) {
 		DBG("dsi host already on");
 		goto unlock_ret;
+	}
+
+	/*
+	 * A normal power-on starts a new link and gets one link reset
+	 * allowance. reset_link() re-powers the host through this function
+	 * with link_reset_in_progress set, so its allowance stays used.
+	 */
+	if (!msm_host->link_reset_in_progress) {
+		msm_host->link_reset_tried = false;
+		msm_host->link_reset_failed = false;
+		msm_host->cmd_dma_poll_left = 0;
 	}
 
 	msm_host->byte_intf_clk_div_2 = phy_shared_timings->byte_intf_clk_div_2;
@@ -3015,14 +3301,19 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 		goto unlock_ret;
 	}
 
-	pm_runtime_get_sync(&msm_host->pdev->dev);
+	ret = pm_runtime_resume_and_get(&msm_host->pdev->dev);
+	if (ret) {
+		pr_err("%s: failed to resume device. ret=%d\n", __func__, ret);
+		goto fail_disable_reg;
+	}
 	ret = cfg_hnd->ops->link_clk_set_rate(msm_host);
 	if (!ret)
 		ret = cfg_hnd->ops->link_clk_enable(msm_host);
 	if (ret) {
 		pr_err("%s: failed to enable link clocks. ret=%d\n",
 		       __func__, ret);
-		goto fail_disable_reg;
+		/* link_clk_enable() undid its own partial enables. */
+		goto fail_put_pm;
 	}
 
 	ret = pinctrl_pm_select_default_state(&msm_host->pdev->dev);
@@ -3051,6 +3342,10 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 		if (msm_host->splash) {
 			msm_host->splash = false;
 			dsi_write(msm_host, REG_DSI_CLK_CTRL, DSI_CLK_CTRL_ENABLE_CLKS);
+			/* The bootloader's pending interrupt status is not ours. */
+			spin_lock_irqsave(&msm_host->intr_lock, flags);
+			dsi_intr_ack_all_locked(msm_host);
+			spin_unlock_irqrestore(&msm_host->intr_lock, flags);
 		} else {
 			dsi_sw_reset(msm_host);
 		}
@@ -3069,6 +3364,7 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 
 fail_disable_clk:
 	cfg_hnd->ops->link_clk_disable(msm_host);
+fail_put_pm:
 	pm_runtime_put(&msm_host->pdev->dev);
 fail_disable_reg:
 	regulator_bulk_disable(msm_host->cfg_hnd->cfg->num_regulators,
@@ -3089,6 +3385,18 @@ int msm_dsi_host_power_off(struct mipi_dsi_host *host)
 		goto unlock_ret;
 	}
 
+	/*
+	 * Mark the host off before the first register or clock is touched,
+	 * and drain error work that may already be running on the old state.
+	 * Callers have masked the IRQ (manager, or reset_link()), so neither
+	 * the IRQ handler nor a queued err_work can access the controller
+	 * once the teardown below starts.
+	 */
+	msm_host->power_on = false;
+	host->boot_stream = false;
+	cancel_work_sync(&msm_host->err_work);
+	msm_host->err_work_state = 0;
+
 	dsi_ctrl_disable(msm_host);
 
 	pinctrl_pm_select_sleep_state(&msm_host->pdev->dev);
@@ -3102,9 +3410,6 @@ int msm_dsi_host_power_off(struct mipi_dsi_host *host)
 	msm_dsi_sfpb_config(msm_host, false);
 
 	DBG("-");
-
-	msm_host->power_on = false;
-	host->boot_stream = false;
 
 unlock_ret:
 	mutex_unlock(&msm_host->dev_mutex);

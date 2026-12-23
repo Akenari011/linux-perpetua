@@ -187,19 +187,6 @@ int msm_atomic_check(struct drm_device *dev, struct drm_atomic_commit *state)
 	struct msm_kms *kms = priv->kms;
 	int ret = 0;
 
-	{
-		struct drm_crtc *dbg_crtc;
-		struct drm_crtc_state *dbg_old, *dbg_new;
-		int dbg_i;
-
-		for_each_oldnew_crtc_in_state(state, dbg_crtc, dbg_old, dbg_new, dbg_i) {
-			if (dbg_new->active_changed)
-				dev_info(dev->dev, "atomic_check crtc%d active=%d->%d mode=%d conn=%d\n",
-					 dbg_crtc->base.id, dbg_old->active, dbg_new->active,
-					 dbg_new->mode_changed, dbg_new->connectors_changed);
-		}
-	}
-
 	/* DPU decides when a CTM needs a modeset: dpu_crtc_check_mode_changed(). */
 	if (kms && kms->funcs && kms->funcs->check_mode_changed)
 		ret = kms->funcs->check_mode_changed(kms, state);
@@ -219,17 +206,6 @@ void msm_atomic_commit_tail(struct drm_atomic_commit *state)
 	bool async = can_do_async(state, &async_crtc);
 
 	trace_msm_atomic_commit_tail_start(async, crtc_mask);
-	{
-		struct drm_crtc *dbg_crtc;
-		struct drm_crtc_state *dbg_old, *dbg_new;
-		int dbg_i;
-
-		for_each_oldnew_crtc_in_state(state, dbg_crtc, dbg_old, dbg_new, dbg_i) {
-			if (dbg_new->active_changed)
-				dev_info(dev->dev, "commit_tail enter crtc%d active=%d->%d\n",
-					 dbg_crtc->base.id, dbg_old->active, dbg_new->active);
-		}
-	}
 
 	kms->funcs->enable_commit(kms);
 
@@ -254,19 +230,6 @@ void msm_atomic_commit_tail(struct drm_atomic_commit *state)
 	/*
 	 * Push atomic updates down to hardware:
 	 */
-	{
-		struct drm_crtc *dbg_crtc;
-		struct drm_crtc_state *dbg_old, *dbg_new;
-		int dbg_i;
-
-		for_each_oldnew_crtc_in_state(state, dbg_crtc, dbg_old, dbg_new, dbg_i) {
-			if (dbg_new->active_changed || dbg_new->mode_changed || dbg_new->connectors_changed)
-				dev_info(dev->dev, "modeset crtc%d active=%d->%d mode_chg=%d active_chg=%d conn_chg=%d enc=%#x\n",
-					 dbg_crtc->base.id, dbg_old->active, dbg_new->active,
-					 dbg_new->mode_changed, dbg_new->active_changed,
-					 dbg_new->connectors_changed, dbg_new->encoder_mask);
-		}
-	}
 	drm_atomic_helper_commit_modeset_disables(dev, state);
 	drm_atomic_helper_commit_planes(dev, state, 0);
 	drm_atomic_helper_commit_modeset_enables(dev, state);

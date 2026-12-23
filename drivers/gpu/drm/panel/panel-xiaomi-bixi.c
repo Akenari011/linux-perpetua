@@ -29,6 +29,8 @@
 
 #define BIXI_MAX_BRIGHTNESS	16383
 #define BIXI_DEFAULT_BRIGHTNESS	16383
+/* Bounded attempts for the panel init/PPS sequence (power, DCS, PPS). */
+#define BIXI_PANEL_INIT_ATTEMPTS	3
 
 enum bixi_panel_variant {
 	BIXI_PANEL_PRIM,
@@ -447,6 +449,28 @@ static void bixi_panel_send(struct mipi_dsi_multi_context *dsi_ctx,
 		mipi_dsi_dcs_write_buffer_multi(dsi_ctx, &table[i + 1], table[i]);
 }
 
+/* Enter LP mode and return the previous mode so the caller can restore it. */
+static bool bixi_panel_lpm_enter(struct bixi_panel *ctx)
+{
+	bool was_lpm = !!(ctx->dsi->mode_flags & MIPI_DSI_MODE_LPM);
+
+	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+	return was_lpm;
+}
+
+static void bixi_panel_lpm_exit(struct bixi_panel *ctx)
+{
+	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+}
+
+static void bixi_panel_lpm_restore(struct bixi_panel *ctx, bool was_lpm)
+{
+	if (was_lpm)
+		ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+	else
+		bixi_panel_lpm_exit(ctx);
+}
+
 static bool bixi_panel_is_60hz(struct bixi_panel *ctx)
 {
 	const struct drm_connector_state *conn_state;
@@ -535,10 +559,11 @@ static int bixi_panel_set_brightness(struct bixi_panel *ctx, u16 brightness)
 {
 	u8 buf[3] = { MIPI_DCS_SET_DISPLAY_BRIGHTNESS, brightness >> 8, brightness & 0xff };
 	bool lpm = ctx->desc->bl_lp_mode;
+	bool was_lpm = false;
 	int ret;
 
 	if (lpm)
-		ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+		was_lpm = bixi_panel_lpm_enter(ctx);
 	/*
 	 * The stock panel sequences write 0x51 as a DCS long write (0x39), and
 	 * the cover panel takes it in LP mode.  A short 0x15 write of the two
@@ -547,73 +572,98 @@ static int bixi_panel_set_brightness(struct bixi_panel *ctx, u16 brightness)
 	 */
 	ret = mipi_dsi_dcs_write_buffer(ctx->dsi, buf, sizeof(buf));
 	if (lpm)
-		ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+		bixi_panel_lpm_restore(ctx, was_lpm);
 	return ret < 0 ? ret : 0;
+}
+
+static int bixi_panel_prepare_once(struct bixi_panel *ctx)
+{
+	struct device *dev = &ctx->dsi->dev;
+	struct drm_dsc_picture_parameter_set pps;
+	u16 br = 0;
+	int ret;
+
+	ret = bixi_panel_power_on(ctx);
+	if (ret)
+		return ret;
+
+	bixi_panel_lpm_enter(ctx);
+
+	ret = bixi_panel_on(ctx);
+	if (ret)
+		goto err_power;
+
+	drm_dsc_pps_payload_pack(&pps, &ctx->dsc);
+	ret = mipi_dsi_picture_parameter_set(ctx->dsi, &pps);
+	if (ret)
+		goto err_power;
+	/*
+	 * The vendor init sequence carries decoder writes (0x91) that do not
+	 * match the stream; the PPS above replaces them.  Let the panel latch
+	 * it before the first compressed frame arrives, otherwise a wake can
+	 * show pink noise until the next frame.
+	 *
+	 * The PPS is re-sent here on each prepare; the existing 30 ms latch
+	 * margin is kept as-is (waiting for TE/vsync would need DPU plumbing
+	 * outside this driver).
+	 */
+	msleep(30);
+
+	bixi_panel_lpm_exit(ctx);
+
+	/* init_head writes 0x51=0x0000; use props.brightness (not get_brightness, which is 0 while blanked). */
+	if (ctx->panel.backlight) {
+		int bret;
+
+		br = ctx->panel.backlight->props.brightness ? : BIXI_DEFAULT_BRIGHTNESS;
+		bret = bixi_panel_set_brightness(ctx, br);
+		/*
+		 * A failed brightness write does not undo the completed init and
+		 * PPS: keep the panel prepared and let enable()/bl_work() rewrite
+		 * the brightness.
+		 */
+		if (bret < 0)
+			dev_err(dev, "failed to restore brightness %u: %d\n", br, bret);
+		else
+			dev_info(dev, "prepare done seq=%u br=%u\n", ctx->seq, br);
+	}
+
+	return 0;
+
+err_power:
+	/* Always leave the link in HS mode and the panel powered down on failure. */
+	bixi_panel_lpm_exit(ctx);
+	bixi_panel_power_off(ctx);
+	return ret;
 }
 
 static int bixi_panel_prepare(struct drm_panel *panel)
 {
 	struct bixi_panel *ctx = to_bixi_panel(panel);
 	struct device *dev = &ctx->dsi->dev;
-	struct drm_dsc_picture_parameter_set pps;
-	int ret;
+	int attempt, ret;
 
 	ctx->seq++;
 	dev_info(dev, "prepare enter seq=%u\n", ctx->seq);
-	ret = bixi_panel_power_on(ctx);
-	if (ret) {
-		dev_err(dev, "power_on failed: %d\n", ret);
-		return ret;
+
+	for (attempt = 1; attempt <= BIXI_PANEL_INIT_ATTEMPTS; attempt++) {
+		ret = bixi_panel_prepare_once(ctx);
+		if (!ret)
+			return 0;
+
+		dev_warn(dev, "panel init attempt %d/%d failed: %d\n",
+			 attempt, BIXI_PANEL_INIT_ATTEMPTS, ret);
+		/*
+		 * Keep the existing off window: power_off() already sleeps 50 ms
+		 * after discharging the rails, and the old single retry waited
+		 * another 50 ms before powering back on.
+		 */
+		if (attempt < BIXI_PANEL_INIT_ATTEMPTS)
+			msleep(50);
 	}
 
-	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
-
-	ret = bixi_panel_on(ctx);
-	if (ret == -ETIMEDOUT) {
-		dev_warn(dev, "panel init timed out (-110), resetting and retrying once\n");
-		ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
-		bixi_panel_power_off(ctx);
-		msleep(50);
-		ret = bixi_panel_power_on(ctx);
-		if (ret)
-			return ret;
-		ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
-		ret = bixi_panel_on(ctx);
-	}
-	if (ret < 0) {
-		dev_err(dev, "failed to initialise panel: %d\n", ret);
-		goto err;
-	}
-
-	drm_dsc_pps_payload_pack(&pps, &ctx->dsc);
-	ret = mipi_dsi_picture_parameter_set(ctx->dsi, &pps);
-	if (ret < 0) {
-		dev_err(dev, "failed to send PPS: %d\n", ret);
-		goto err;
-	}
-	/*
-	 * The vendor init sequence carries decoder writes (0x91) that do not
-	 * match the stream; the PPS above replaces them.  Let the panel latch
-	 * it before the first compressed frame arrives, otherwise a wake can
-	 * show pink noise until the next frame.
-	 */
-	msleep(30);
-
-	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
-
-	/* init_head writes 0x51=0x0000; use props.brightness (not get_brightness, which is 0 while blanked). */
-	if (ctx->panel.backlight) {
-		u16 br = ctx->panel.backlight->props.brightness ? : BIXI_DEFAULT_BRIGHTNESS;
-		int bret = bixi_panel_set_brightness(ctx, br);
-
-		dev_info(dev, "prepare done seq=%u br=%u ret=%d\n", ctx->seq, br, bret);
-	}
-
-	return 0;
-
-err:
-	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
-	bixi_panel_power_off(ctx);
+	dev_err(dev, "failed to initialise panel after %d attempts: %d\n",
+		BIXI_PANEL_INIT_ATTEMPTS, ret);
 	return ret;
 }
 
@@ -638,6 +688,18 @@ static int bixi_panel_enable(struct drm_panel *panel)
 {
 	struct bixi_panel *ctx = to_bixi_panel(panel);
 
+	/*
+	 * drm_panel_prepare() is void and leaves panel->prepared false when
+	 * the panel failed to initialise.  Do not send DCS writes or enable
+	 * the backlight in that state; returning an error also makes
+	 * drm_panel_enable() skip backlight_enable().
+	 */
+	if (!ctx->panel.prepared) {
+		dev_err(&ctx->dsi->dev, "enable seq=%u refused: panel not prepared\n",
+			ctx->seq);
+		return -EIO;
+	}
+
 	if (ctx->panel.backlight) {
 		u16 br = ctx->panel.backlight->props.brightness ? : BIXI_DEFAULT_BRIGHTNESS;
 		int bret = bixi_panel_set_brightness(ctx, br);
@@ -653,26 +715,39 @@ static int bixi_panel_disable(struct drm_panel *panel)
 {
 	struct bixi_panel *ctx = to_bixi_panel(panel);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+	bool was_lpm;
 
 	cancel_delayed_work_sync(&ctx->bl_work);
 	/* Stock o8_42_02_0a prim/sec off-command-state is dsi_lp_mode. */
-	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+	was_lpm = bixi_panel_lpm_enter(ctx);
 	dev_info(&ctx->dsi->dev, "disable enter seq=%u\n", ctx->seq);
 	bixi_panel_send(&dsi_ctx, ctx->desc->off_cmds, ctx->desc->off_cmds_len);
 	mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 20);
+	/* Restore the caller's link mode instead of leaking LPM into the next enable. */
+	bixi_panel_lpm_restore(ctx, was_lpm);
 	dev_info(&ctx->dsi->dev, "disable exit seq=%u err=%d\n", ctx->seq, dsi_ctx.accum_err);
 
-	return dsi_ctx.accum_err;
+	/*
+	 * drm_panel_disable() keeps panel->enabled set when ->disable() returns
+	 * an error, which makes the next drm_panel_enable() a no-op.  The panel
+	 * is powered down by unprepare anyway, so log the failure and report
+	 * success to keep the core lifecycle state consistent.
+	 */
+	if (dsi_ctx.accum_err)
+		dev_err(&ctx->dsi->dev, "disable seq=%u off commands failed: %d\n",
+			ctx->seq, dsi_ctx.accum_err);
+	return 0;
 }
 
 static int bixi_panel_unprepare(struct drm_panel *panel)
 {
 	struct bixi_panel *ctx = to_bixi_panel(panel);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+	bool was_lpm;
 
 	cancel_delayed_work_sync(&ctx->bl_work);
-	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+	was_lpm = bixi_panel_lpm_enter(ctx);
 	dev_info(&ctx->dsi->dev, "unprepare enter seq=%u\n", ctx->seq);
 	mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 120);
@@ -680,7 +755,7 @@ static int bixi_panel_unprepare(struct drm_panel *panel)
 		dev_err(&ctx->dsi->dev, "failed to enter sleep mode: %d\n",
 			dsi_ctx.accum_err);
 
-	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	bixi_panel_lpm_restore(ctx, was_lpm);
 	bixi_panel_power_off(ctx);
 	dev_info(&ctx->dsi->dev, "unprepare exit seq=%u\n", ctx->seq);
 	return 0;
