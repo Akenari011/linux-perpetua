@@ -606,7 +606,9 @@ static void bixi_panel_read_power_mode(struct bixi_panel *ctx)
 	bool lpm = ctx->desc->bl_lp_mode;
 	bool was_lpm = false;
 	u8 mode = 0;
-	int ret;
+	u8 dbv[2] = { 0 };
+	u8 ctrl = 0;
+	int ret, dbv_ret = 0, ctrl_ret = 0;
 
 	if (!dcs_readback || ctx->dcs_read_fused)
 		return;
@@ -622,6 +624,12 @@ static void bixi_panel_read_power_mode(struct bixi_panel *ctx)
 		was_lpm = bixi_panel_lpm_enter(ctx);
 	ret = mipi_dsi_dcs_read(ctx->dsi, MIPI_DCS_GET_POWER_MODE, &mode,
 				sizeof(mode));
+	if (ret >= 1) {
+		dbv_ret = mipi_dsi_dcs_read(ctx->dsi, MIPI_DCS_GET_DISPLAY_BRIGHTNESS,
+					    dbv, sizeof(dbv));
+		ctrl_ret = mipi_dsi_dcs_read(ctx->dsi, MIPI_DCS_GET_CONTROL_DISPLAY,
+					     &ctrl, sizeof(ctrl));
+	}
 	if (lpm)
 		bixi_panel_lpm_restore(ctx, was_lpm);
 	if (ret < 1) {
@@ -630,13 +638,14 @@ static void bixi_panel_read_power_mode(struct bixi_panel *ctx)
 			panel, ctx->seq, ret);
 		return;
 	}
-	dev_info(dev, "dcs0a panel=%s seq=%u ret=%d pm=0x%02x display=%u normal=%u sleep=%u partial=%u idle=%u\n",
+	dev_info(dev, "dcs0a panel=%s seq=%u ret=%d pm=0x%02x display=%u normal=%u sleep=%u partial=%u idle=%u dbv_ret=%d dbv=0x%02x%02x ctrl_ret=%d ctrl=0x%02x\n",
 		 panel, ctx->seq, ret, mode,
 		 !!(mode & MIPI_DSI_DCS_POWER_MODE_DISPLAY),
 		 !!(mode & MIPI_DSI_DCS_POWER_MODE_NORMAL),
 		 !!(mode & MIPI_DSI_DCS_POWER_MODE_SLEEP),
 		 !!(mode & MIPI_DSI_DCS_POWER_MODE_PARTIAL),
-		 !!(mode & MIPI_DSI_DCS_POWER_MODE_IDLE));
+		 !!(mode & MIPI_DSI_DCS_POWER_MODE_IDLE),
+		 dbv_ret, dbv[0], dbv[1], ctrl_ret, ctrl);
 }
 
 static int bixi_panel_prepare_once(struct bixi_panel *ctx)
