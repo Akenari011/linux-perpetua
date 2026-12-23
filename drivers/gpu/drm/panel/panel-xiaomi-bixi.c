@@ -603,6 +603,8 @@ static void bixi_panel_read_power_mode(struct bixi_panel *ctx)
 {
 	struct device *dev = &ctx->dsi->dev;
 	const char *panel = ctx->desc->variant == BIXI_PANEL_PRIM ? "prim" : "sec";
+	bool lpm = ctx->desc->bl_lp_mode;
+	bool was_lpm = false;
 	u8 mode = 0;
 	int ret;
 
@@ -616,8 +618,12 @@ static void bixi_panel_read_power_mode(struct bixi_panel *ctx)
 	}
 	ctx->dcs_read_tries++;
 
+	if (lpm)
+		was_lpm = bixi_panel_lpm_enter(ctx);
 	ret = mipi_dsi_dcs_read(ctx->dsi, MIPI_DCS_GET_POWER_MODE, &mode,
 				sizeof(mode));
+	if (lpm)
+		bixi_panel_lpm_restore(ctx, was_lpm);
 	if (ret < 1) {
 		ctx->dcs_read_fused = true;
 		dev_err(dev, "dcs0a panel=%s seq=%u ret=%d: readback failed, fused\n",
