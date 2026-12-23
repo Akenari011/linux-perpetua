@@ -570,25 +570,60 @@ static int bixi_panel_on(struct bixi_panel *ctx)
 	return dsi_ctx.accum_err;
 }
 
-static int bixi_panel_set_brightness(struct bixi_panel *ctx, u16 brightness)
+static ssize_t bixi_panel_dsi_transfer(struct bixi_panel *ctx, struct mipi_dsi_msg *msg)
+{
+	const struct mipi_dsi_host_ops *ops = ctx->dsi->host->ops;
+
+	if (!ops || !ops->transfer)
+		return -ENOSYS;
+
+	return ops->transfer(ctx->dsi->host, msg);
+}
+
+static int bixi_panel_dsi_read(struct bixi_panel *ctx, u8 cmd, void *data,
+			       size_t len, bool lpm)
+{
+	struct mipi_dsi_msg msg = {
+		.channel = ctx->dsi->channel,
+		.type = MIPI_DSI_DCS_READ,
+		.flags = lpm ? MIPI_DSI_MSG_USE_LPM : 0,
+		.tx_len = 1,
+		.tx_buf = &cmd,
+		.rx_len = len,
+		.rx_buf = data,
+	};
+
+	return bixi_panel_dsi_transfer(ctx, &msg);
+}
+
+/*
+ * Write DCS 0x51 as a long write.  The stock panel sequences write 0x51 as a
+ * DCS long write (0x39), and the cover panel takes it in LP mode.  A short
+ * 0x15 write of the two brightness bytes is silently ignored by that panel,
+ * leaving its DBV at the zero written during init and the screen dark.
+ *
+ * The LPM choice is per message, so this does not modify the shared
+ * dsi->mode_flags (which would race with other callers of the DSI host).
+ */
+static int bixi_panel_write_brightness(struct bixi_panel *ctx, u16 brightness, bool lpm)
 {
 	u8 buf[3] = { MIPI_DCS_SET_DISPLAY_BRIGHTNESS, brightness >> 8, brightness & 0xff };
-	bool lpm = ctx->desc->bl_lp_mode;
-	bool was_lpm = false;
-	int ret;
+	struct mipi_dsi_msg msg = {
+		.channel = ctx->dsi->channel,
+		.type = MIPI_DSI_DCS_LONG_WRITE,
+		.flags = lpm ? MIPI_DSI_MSG_USE_LPM : 0,
+		.tx_len = sizeof(buf),
+		.tx_buf = buf,
+	};
+	ssize_t ret;
 
-	if (lpm)
-		was_lpm = bixi_panel_lpm_enter(ctx);
-	/*
-	 * The stock panel sequences write 0x51 as a DCS long write (0x39), and
-	 * the cover panel takes it in LP mode.  A short 0x15 write of the two
-	 * brightness bytes is silently ignored by that panel, leaving its DBV
-	 * at the zero written during init and the screen dark.
-	 */
-	ret = mipi_dsi_dcs_write_buffer(ctx->dsi, buf, sizeof(buf));
-	if (lpm)
-		bixi_panel_lpm_restore(ctx, was_lpm);
+	ret = bixi_panel_dsi_transfer(ctx, &msg);
 	return ret < 0 ? ret : 0;
+}
+
+static int bixi_panel_set_brightness(struct bixi_panel *ctx, u16 brightness)
+{
+	return bixi_panel_write_brightness(ctx, brightness, ctx->desc->bl_lp_mode);
 }
 
 /*
@@ -598,17 +633,20 @@ static int bixi_panel_set_brightness(struct bixi_panel *ctx, u16 brightness)
  * dsi_host_recover_link).  It runs in the existing deferred work, never
  * from prepare(), and skips unless the panel is still prepared+enabled.
  * A failed read (or exhausting the try budget) fuses it for good.
+ * On a bl_lp_mode panel a zero 0x52 DBV also does one HS-mode 0x51 retry
+ * and a 0x52 re-read; the same try budget bounds those attempts.
  */
-static void bixi_panel_read_power_mode(struct bixi_panel *ctx)
+static void bixi_panel_read_power_mode(struct bixi_panel *ctx, u16 br)
 {
 	struct device *dev = &ctx->dsi->dev;
 	const char *panel = ctx->desc->variant == BIXI_PANEL_PRIM ? "prim" : "sec";
 	bool lpm = ctx->desc->bl_lp_mode;
-	bool was_lpm = false;
 	u8 mode = 0;
 	u8 dbv[2] = { 0 };
 	u8 ctrl = 0;
+	u8 dbv_retry[2] = { 0 };
 	int ret, dbv_ret = 0, ctrl_ret = 0;
+	int hs_ret = 0, dbv_retry_ret = 0;
 
 	if (!dcs_readback || ctx->dcs_read_fused)
 		return;
@@ -620,24 +658,33 @@ static void bixi_panel_read_power_mode(struct bixi_panel *ctx)
 	}
 	ctx->dcs_read_tries++;
 
-	if (lpm)
-		was_lpm = bixi_panel_lpm_enter(ctx);
-	ret = mipi_dsi_dcs_read(ctx->dsi, MIPI_DCS_GET_POWER_MODE, &mode,
-				sizeof(mode));
+	ret = bixi_panel_dsi_read(ctx, MIPI_DCS_GET_POWER_MODE, &mode,
+				  sizeof(mode), lpm);
 	if (ret >= 1) {
-		dbv_ret = mipi_dsi_dcs_read(ctx->dsi, MIPI_DCS_GET_DISPLAY_BRIGHTNESS,
-					    dbv, sizeof(dbv));
-		ctrl_ret = mipi_dsi_dcs_read(ctx->dsi, MIPI_DCS_GET_CONTROL_DISPLAY,
-					     &ctrl, sizeof(ctrl));
+		dbv_ret = bixi_panel_dsi_read(ctx, MIPI_DCS_GET_DISPLAY_BRIGHTNESS,
+					      dbv, sizeof(dbv), lpm);
+		ctrl_ret = bixi_panel_dsi_read(ctx, MIPI_DCS_GET_CONTROL_DISPLAY,
+					       &ctrl, sizeof(ctrl), lpm);
 	}
-	if (lpm)
-		bixi_panel_lpm_restore(ctx, was_lpm);
 	if (ret < 1) {
 		ctx->dcs_read_fused = true;
 		dev_err(dev, "dcs0a panel=%s seq=%u ret=%d: readback failed, fused\n",
 			panel, ctx->seq, ret);
 		return;
 	}
+
+	if (ctx->desc->bl_lp_mode && dbv_ret == 2 &&
+	    ((dbv[0] << 8) | dbv[1]) == 0 && br > 0) {
+		hs_ret = bixi_panel_write_brightness(ctx, br, false);
+		dbv_retry_ret = bixi_panel_dsi_read(ctx,
+						    MIPI_DCS_GET_DISPLAY_BRIGHTNESS,
+						    dbv_retry, sizeof(dbv_retry),
+						    lpm);
+		dev_info(dev, "dcs0a retry_hs panel=%s seq=%u br=%u hs_ret=%d dbv_retry_ret=%d dbv_retry_hs=0x%02x%02x\n",
+			 panel, ctx->seq, br, hs_ret, dbv_retry_ret,
+			 dbv_retry[0], dbv_retry[1]);
+	}
+
 	dev_info(dev, "dcs0a panel=%s seq=%u ret=%d pm=0x%02x display=%u normal=%u sleep=%u partial=%u idle=%u dbv_ret=%d dbv=0x%02x%02x ctrl_ret=%d ctrl=0x%02x\n",
 		 panel, ctx->seq, ret, mode,
 		 !!(mode & MIPI_DSI_DCS_POWER_MODE_DISPLAY),
@@ -681,9 +728,11 @@ static int bixi_panel_prepare_once(struct bixi_panel *ctx)
 	 */
 	msleep(30);
 
-	bixi_panel_lpm_exit(ctx);
-
-	/* init_head writes 0x51=0x0000; use props.brightness (not get_brightness, which is 0 while blanked). */
+	/*
+	 * Write the first 0x51=br while the panel is still in the LP window
+	 * and no frame stream is active.  init_head wrote 0x51=0x0000; use
+	 * props.brightness (not get_brightness, which is 0 while blanked).
+	 */
 	if (ctx->panel.backlight) {
 		int bret;
 
@@ -699,6 +748,8 @@ static int bixi_panel_prepare_once(struct bixi_panel *ctx)
 		else
 			dev_info(dev, "prepare done seq=%u br=%u\n", ctx->seq, br);
 	}
+
+	bixi_panel_lpm_exit(ctx);
 
 	return 0;
 
@@ -758,7 +809,7 @@ static void bixi_panel_bl_work(struct work_struct *work)
 		ctx->dcs_read_fused = true;
 		return;
 	}
-	bixi_panel_read_power_mode(ctx);
+	bixi_panel_read_power_mode(ctx, br);
 	/* Single post-first-frame resend avoids colliding with the wake DSC commit. */
 }
 
