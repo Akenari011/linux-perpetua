@@ -137,6 +137,10 @@ static int sc8280xp_tdm_hw_params(struct snd_pcm_substream *substream,
 		return ret;
 
 	codec_fmt = data->priv->tdm_codec_dai_fmt ?: data->priv->codec_dai_fmt;
+	if (codec_fmt && of_machine_is_compatible("xiaomi,bixi"))
+		codec_fmt = SND_SOC_DAIFMT_BC_FC |
+			    SND_SOC_DAIFMT_IB_NF |
+			    SND_SOC_DAIFMT_DSP_A;
 	if (codec_fmt) {
 		for_each_rtd_codec_dais(rtd, i, codec_dai) {
 			ret = snd_soc_dai_set_fmt(codec_dai, codec_fmt);
