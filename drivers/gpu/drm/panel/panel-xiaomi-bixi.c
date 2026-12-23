@@ -31,6 +31,18 @@
 #define BIXI_DEFAULT_BRIGHTNESS	16383
 /* Bounded attempts for the panel init/PPS sequence (power, DCS, PPS). */
 #define BIXI_PANEL_INIT_ATTEMPTS	3
+/* Bounded attempts for the K66 DCS 0x0a power-mode readback. */
+#define BIXI_DCS_READ_TRIES	16
+
+/*
+ * K66: read DCS GET_POWER_MODE (0x0a) after the frame stream has settled
+ * (the existing 400 ms bl_work, the same point as the delayed brightness
+ * write) and log the panel, sequence, return value and power bits.  Off
+ * via panel_xiaomi_bixi.dcs_readback=0.
+ */
+static bool dcs_readback = true;
+module_param(dcs_readback, bool, 0644);
+MODULE_PARM_DESC(dcs_readback, "Read DCS 0x0a power mode after the first frame (default: on)");
 
 enum bixi_panel_variant {
 	BIXI_PANEL_PRIM,
@@ -76,6 +88,9 @@ struct bixi_panel {
 	u8 bl_step;
 	u8 dcs_reg;
 	u8 dcs_count;
+	/* K66 DCS 0x0a readback: try budget and sticky failure fuse. */
+	u8 dcs_read_tries;
+	bool dcs_read_fused;
 };
 
 static inline struct bixi_panel *to_bixi_panel(struct drm_panel *panel)
@@ -576,6 +591,48 @@ static int bixi_panel_set_brightness(struct bixi_panel *ctx, u16 brightness)
 	return ret < 0 ? ret : 0;
 }
 
+/*
+ * K66: DCS 0x0a power-mode readback.  Called only from bl_work directly
+ * after a successful brightness write, so the link is up and the host is
+ * not in the failed-reset power-off state (a transfer then would call
+ * dsi_host_recover_link).  It runs in the existing deferred work, never
+ * from prepare(), and skips unless the panel is still prepared+enabled.
+ * A failed read (or exhausting the try budget) fuses it for good.
+ */
+static void bixi_panel_read_power_mode(struct bixi_panel *ctx)
+{
+	struct device *dev = &ctx->dsi->dev;
+	const char *panel = ctx->desc->variant == BIXI_PANEL_PRIM ? "prim" : "sec";
+	u8 mode = 0;
+	int ret;
+
+	if (!dcs_readback || ctx->dcs_read_fused)
+		return;
+	if (!ctx->panel.prepared || !ctx->panel.enabled)
+		return;
+	if (ctx->dcs_read_tries >= BIXI_DCS_READ_TRIES) {
+		ctx->dcs_read_fused = true;
+		return;
+	}
+	ctx->dcs_read_tries++;
+
+	ret = mipi_dsi_dcs_read(ctx->dsi, MIPI_DCS_GET_POWER_MODE, &mode,
+				sizeof(mode));
+	if (ret < 1) {
+		ctx->dcs_read_fused = true;
+		dev_err(dev, "dcs0a panel=%s seq=%u ret=%d: readback failed, fused\n",
+			panel, ctx->seq, ret);
+		return;
+	}
+	dev_info(dev, "dcs0a panel=%s seq=%u ret=%d pm=0x%02x display=%u normal=%u sleep=%u partial=%u idle=%u\n",
+		 panel, ctx->seq, ret, mode,
+		 !!(mode & MIPI_DSI_DCS_POWER_MODE_DISPLAY),
+		 !!(mode & MIPI_DSI_DCS_POWER_MODE_NORMAL),
+		 !!(mode & MIPI_DSI_DCS_POWER_MODE_SLEEP),
+		 !!(mode & MIPI_DSI_DCS_POWER_MODE_PARTIAL),
+		 !!(mode & MIPI_DSI_DCS_POWER_MODE_IDLE));
+}
+
 static int bixi_panel_prepare_once(struct bixi_panel *ctx)
 {
 	struct device *dev = &ctx->dsi->dev;
@@ -681,6 +738,12 @@ static void bixi_panel_bl_work(struct work_struct *work)
 	ret = bixi_panel_set_brightness(ctx, br);
 	dev_info(&ctx->dsi->dev, "bl delayed seq=%u step=%u br=%u ret=%d\n",
 		 ctx->seq, ctx->bl_step, br, ret);
+	if (ret < 0) {
+		/* Bus error: the host may be off, do not start a read. */
+		ctx->dcs_read_fused = true;
+		return;
+	}
+	bixi_panel_read_power_mode(ctx);
 	/* Single post-first-frame resend avoids colliding with the wake DSC commit. */
 }
 
