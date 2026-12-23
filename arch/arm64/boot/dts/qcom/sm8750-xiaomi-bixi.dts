@@ -369,11 +369,12 @@
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
 
-		/* Stock pm_humu_l9: the fingerprint sensor's 3.3 V supply. */
+		/* Stock pm_humu_l9: the fingerprint sensor's 3.3 V supply.
+		 * Align bounds to pmic5_pldo 8 mV step (1504000 + 224/225 * 8000). */
 		vreg_l9b_3p3: ldo9 {
 			regulator-name = "vreg_l9b_3p3";
-			regulator-min-microvolt = <3300000>;
-			regulator-max-microvolt = <3300000>;
+			regulator-min-microvolt = <3296000>;
+			regulator-max-microvolt = <3304000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
 
