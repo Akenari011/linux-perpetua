@@ -261,6 +261,15 @@ config CHARGER_SC8547_SVOOC
 	  The Qualcomm PMIC GLINK USB supply detects the charger and gives
 	  up its input while the pumps charge.
 
+config CHARGER_SC8541_RS
+	tristate "Southchip SC8541 charge pump driver (Rust)"
+	depends on I2C && RUST
+	help
+	  Say Y or M here to enable the Rust driver for the Southchip SC8541
+	  dual 2:1 switched capacitor charge pump.  It programs the hardware
+	  protection thresholds and reports the device state; direct charging
+	  is left disabled.
+
 config BATTERY_OLPC
 	tristate "One Laptop Per Child battery"
 	depends on OLPC_EC

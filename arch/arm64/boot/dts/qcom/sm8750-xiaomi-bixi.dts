@@ -807,6 +807,21 @@
 	};
 };
 
+&i2c11 {
+	status = "okay";
+	clock-frequency = <400000>;
+
+	sc8541_master: charge-pump@6a {
+		compatible = "southchip,sc8541", "sc8541_master";
+		reg = <0x6a>;
+	};
+
+	sc8541_slave: charge-pump@6c {
+		compatible = "southchip,sc8541", "sc8541_slave";
+		reg = <0x6c>;
+	};
+};
+
 &i2c_master_hub_0 {
 	status = "okay";
 };
