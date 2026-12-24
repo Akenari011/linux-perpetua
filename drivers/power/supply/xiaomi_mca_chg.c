@@ -42,7 +42,10 @@
 #define XMCA_PROP_VBUS_UV		0x20002
 #define XMCA_PROP_USB_ONLINE		0x20001
 #define XMCA_PROP_USB_REAL_TYPE	0x2000c
+#define XMCA_PD_PROP_ADAPTER_SVID	0x21012
 #define XMCA_PD_PROP_PDOS		0x21014
+#define XMCA_PD_PROP_PPS_MAX_CUR	0x21016
+#define XMCA_PD_PROP_PPS_APDO_MAX	0x21017
 #define XMCA_PD_PROP_PPS_SELECT	0x2101a
 #define XMCA_PD_PROP_FIXED_VOLT	0x2101b
 
@@ -375,13 +378,15 @@ static u32 xiamca_jeita_limit_ma(struct xiaomi_mca_chg *ctx, int *t_min,
 }
 
 /*
- * Read the 0x21014 PDO list (7 x 3 x __le32 = 84 bytes) and remember a 9V
- * Fixed PDO, or a 9V-capable PPS APDO when no fixed option exists.  Only
- * PDOs with max_mv > 0 && max_ma > 0 are logged.
+ * Read the 0x21014 PDO list (7 x 3 x __le32 = 84 bytes), the adapter SVID
+ * (0x21012) and the PPS capabilities (0x21017/0x21016); remember a 9V Fixed
+ * PDO, or a 9V-capable PPS APDO when no fixed option exists.  Only PDOs
+ * with max_mv > 0 && max_ma > 0 are logged.
  */
-static void xiamca_read_pdos_locked(struct xiaomi_mca_chg *ctx)
+static void xiamca_read_pdos_locked(struct xiaomi_mca_chg *ctx, u32 real_type)
 {
 	__le32 raw[XMCA_PD_MAX_PDOS * XMCA_PD_PDO_WORDS];
+	u32 svid = 0, pps_apdo_max = 0, pps_max_cur = 0;
 	unsigned int i;
 	int ret;
 
@@ -392,32 +397,53 @@ static void xiamca_read_pdos_locked(struct xiaomi_mca_chg *ctx)
 	if (ret) {
 		dev_warn_ratelimited(ctx->dev, "failed to read PD PDO list: %d\n",
 				     ret);
-		return;
-	}
+	} else {
+		for (i = 0; i < XMCA_PD_MAX_PDOS; i++) {
+			u32 min_mv = le32_to_cpu(raw[i * XMCA_PD_PDO_WORDS]);
+			u32 max_mv = le32_to_cpu(raw[i * XMCA_PD_PDO_WORDS + 1]);
+			u32 max_ma = le32_to_cpu(raw[i * XMCA_PD_PDO_WORDS + 2]);
 
-	for (i = 0; i < XMCA_PD_MAX_PDOS; i++) {
-		u32 min_mv = le32_to_cpu(raw[i * XMCA_PD_PDO_WORDS]);
-		u32 max_mv = le32_to_cpu(raw[i * XMCA_PD_PDO_WORDS + 1]);
-		u32 max_ma = le32_to_cpu(raw[i * XMCA_PD_PDO_WORDS + 2]);
+			if (!max_mv || !max_ma)
+				continue;
 
-		if (!max_mv || !max_ma)
-			continue;
+			dev_info(ctx->dev, "PDO[%u]: %u..%u mV, %u mA\n",
+				 i, min_mv, max_mv, max_ma);
 
-		dev_info(ctx->dev, "PDO[%u]: %u..%u mV, %u mA\n",
-			 i, min_mv, max_mv, max_ma);
-
-		if (min_mv == XMCA_9V_TARGET_MV &&
-		    max_mv == XMCA_9V_TARGET_MV) {
-			if (ctx->pd_9v_kind != XMCA_PD_9V_FIXED) {
-				ctx->pd_9v_kind = XMCA_PD_9V_FIXED;
+			if (min_mv == XMCA_9V_TARGET_MV &&
+			    max_mv == XMCA_9V_TARGET_MV) {
+				if (ctx->pd_9v_kind != XMCA_PD_9V_FIXED) {
+					ctx->pd_9v_kind = XMCA_PD_9V_FIXED;
+					ctx->pd_9v_ma = max_ma;
+				}
+			} else if (ctx->pd_9v_kind == XMCA_PD_9V_NONE &&
+				   min_mv <= XMCA_9V_TARGET_MV &&
+				   max_mv >= XMCA_9V_TARGET_MV) {
+				ctx->pd_9v_kind = XMCA_PD_9V_PPS;
 				ctx->pd_9v_ma = max_ma;
 			}
-		} else if (ctx->pd_9v_kind == XMCA_PD_9V_NONE &&
-			   min_mv <= XMCA_9V_TARGET_MV &&
-			   max_mv >= XMCA_9V_TARGET_MV) {
-			ctx->pd_9v_kind = XMCA_PD_9V_PPS;
-			ctx->pd_9v_ma = max_ma;
 		}
+	}
+
+	ret = xiamca_read_u32_locked(ctx, XMCA_PD_PROP_ADAPTER_SVID, &svid);
+	if (!ret)
+		ret = xiamca_read_u32_locked(ctx, XMCA_PD_PROP_PPS_APDO_MAX,
+					     &pps_apdo_max);
+	if (!ret)
+		ret = xiamca_read_u32_locked(ctx, XMCA_PD_PROP_PPS_MAX_CUR,
+					     &pps_max_cur);
+	if (ret)
+		dev_warn_ratelimited(ctx->dev, "failed to read PD info: %d\n",
+				     ret);
+	else
+		dev_info(ctx->dev,
+			 "PD info: svid=0x%04x pps_apdo_max=%u pps_max_cur=%u mA\n",
+			 svid, pps_apdo_max, pps_max_cur);
+
+	if (ctx->pd_9v_kind == XMCA_PD_9V_NONE &&
+	    (real_type == 11 || real_type == 12 || pps_max_cur >= 1000)) {
+		ctx->pd_9v_kind = XMCA_PD_9V_PPS;
+		ctx->pd_9v_ma = (pps_max_cur >= 1000 && pps_max_cur <= 6000) ?
+				pps_max_cur : 2000;
 	}
 }
 
@@ -546,7 +572,7 @@ static void xiamca_sync(struct xiaomi_mca_chg *ctx)
 	if (cur.online && xiamca_is_pd_type(cur.real_type) &&
 	    !ctx->pd_pdos_done) {
 		ctx->pd_pdos_done = true;
-		xiamca_read_pdos_locked(ctx);
+		xiamca_read_pdos_locked(ctx, cur.real_type);
 	}
 
 	if (readonly_probe)
@@ -562,9 +588,13 @@ static void xiamca_sync(struct xiaomi_mca_chg *ctx)
 
 	jeita_ma = xiamca_jeita_limit_ma(ctx, &t_min, &t_max);
 	if (ctx->jeita_ichg_ma != jeita_ma) {
-		dev_info(ctx->dev,
-			 "JEITA charge limit: %u mA (t_min=%d t_max=%d)\n",
-			 jeita_ma, t_min, t_max);
+		if (jeita_ma == U32_MAX)
+			dev_info(ctx->dev, "JEITA normal (t_min=%d t_max=%d)\n",
+				 t_min, t_max);
+		else
+			dev_info(ctx->dev,
+				 "JEITA charge limit: %u mA (t_min=%d t_max=%d)\n",
+				 jeita_ma, t_min, t_max);
 		ctx->jeita_ichg_ma = jeita_ma;
 	}
 	if (!jeita_ma) {
