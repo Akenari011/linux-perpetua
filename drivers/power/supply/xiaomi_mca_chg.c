@@ -42,14 +42,26 @@
 #define XMCA_PROP_VBUS_UV		0x20002
 #define XMCA_PROP_USB_ONLINE		0x20001
 #define XMCA_PROP_USB_REAL_TYPE	0x2000c
+#define XMCA_PD_PROP_PDOS		0x21014
+#define XMCA_PD_PROP_PPS_SELECT	0x2101a
 #define XMCA_PD_PROP_FIXED_VOLT	0x2101b
+
+#define XMCA_PD_MAX_PDOS		7
+#define XMCA_PD_PDO_WORDS		3
+#define XMCA_PD_PDO_BYTES	(XMCA_PD_MAX_PDOS * XMCA_PD_PDO_WORDS * sizeof(__le32))
+#define XMCA_PD_PPS_STEP_MV		20
+#define XMCA_PD_PPS_STEP_MA		50
+#define XMCA_PD_PPS_MAX_MA		2000
 
 #define XMCA_VBUS_ONLINE_MIN_UV	4200000
 #define XMCA_9V_VBUS_MIN_UV		8400000
 #define XMCA_9V_VBUS_MAX_UV		9600000
 #define XMCA_9V_TARGET_MV		9000
-#define XMCA_9V_ICL_MA			1600
-#define XMCA_9V_ICHG_MA		2000
+#define XMCA_9V_ICL_MAX_MA		1800
+#define XMCA_9V_ICHG_MAX_MA		2500
+#define XMCA_5V_ICL_MAX_MA		1500
+#define XMCA_5V_ICHG_MAX_MA		1800
+#define XMCA_JEITA_DEFAULT_MA		1500
 #define XMCA_VBUS_LOG_STEP_UV		100000
 
 struct xiaomi_mca_req {
@@ -73,6 +85,8 @@ struct xiaomi_mca_resp {
 
 static_assert(sizeof(struct xiaomi_mca_req) == XMCA_REQ_SIZE);
 static_assert(sizeof(struct xiaomi_mca_resp) == XMCA_RESP_SIZE);
+static_assert(offsetof(struct xiaomi_mca_resp, data) == 24);
+static_assert(XMCA_PD_PDO_BYTES == 84);
 
 struct xiaomi_mca_status {
 	u32 online;
@@ -81,6 +95,12 @@ struct xiaomi_mca_status {
 	u32 chg_status;
 	u32 icl_ma;
 	u32 vterm_mv;
+};
+
+enum xiamca_pd_9v_kind {
+	XMCA_PD_9V_NONE,
+	XMCA_PD_9V_FIXED,
+	XMCA_PD_9V_PPS,
 };
 
 struct xiaomi_mca_chg {
@@ -102,6 +122,10 @@ struct xiaomi_mca_chg {
 	bool dying;
 	bool charging_enabled;
 	bool pd_9v_tried;
+	bool pd_pdos_done;
+	enum xiamca_pd_9v_kind pd_9v_kind;
+	u32 pd_9v_ma;
+	u32 jeita_ichg_ma;
 	bool logged_once;
 	struct xiaomi_mca_status st;
 	struct xiaomi_mca_status last_st;
@@ -125,9 +149,9 @@ static unsigned int max_ichg_ma = 1500;
 module_param(max_ichg_ma, uint, 0444);
 MODULE_PARM_DESC(max_ichg_ma, "5V charge current limit in mA (clamped to 500..2500)");
 
-static bool enable_9v_pd;
+static bool enable_9v_pd = true;
 module_param(enable_9v_pd, bool, 0444);
-MODULE_PARM_DESC(enable_9v_pd, "Allow requesting 9V fixed PD PDO when USB PD is active");
+MODULE_PARM_DESC(enable_9v_pd, "Allow safe 9V PD/PPS negotiation (default: true)");
 
 /* Caller must hold ctx->io_lock. */
 static int xiamca_xfer_locked(struct xiaomi_mca_chg *ctx, u32 prop_id,
@@ -214,6 +238,21 @@ static int xiamca_write_u8_locked(struct xiaomi_mca_chg *ctx, u32 prop_id,
 				  sizeof(val));
 }
 
+/*
+ * Read a raw property payload.  The 280-byte (XMCA_RESP_SIZE) response
+ * frame has a 24-byte header; xiamca_glink_cb() has already copied the payload
+ * from offset 24, and here min(len, XMCA_DATA_LEN) bytes are returned.
+ */
+static int xiamca_read_raw(struct xiaomi_mca_chg *ctx, u32 prop_id, void *buf,
+			   u32 len)
+{
+	if (len > XMCA_DATA_LEN)
+		len = XMCA_DATA_LEN;
+
+	return xiamca_xfer_locked(ctx, prop_id, XMCA_OPCODE_READ, NULL, buf,
+				  len);
+}
+
 /* cb runs inside pmic_glink under spin_lock_irqsave(&pg->client_lock). */
 static void xiamca_glink_cb(const void *data, size_t len, void *priv)
 {
@@ -249,6 +288,137 @@ static bool xiamca_is_pd_type(u32 real_type)
 static bool xiamca_vbus_is_9v(u32 vbus_uv)
 {
 	return vbus_uv >= XMCA_9V_VBUS_MIN_UV && vbus_uv <= XMCA_9V_VBUS_MAX_UV;
+}
+
+/*
+ * Read both bq27z561 fuel-gauge cell temperatures (0.1 C) and collapse them
+ * to the coldest and hottest reading for the most conservative JEITA limit.
+ */
+static int xiamca_read_cell_temp(int *t_min, int *t_max)
+{
+	static const char * const names[] = {
+		"bq27z561-0",
+		"bq27z561-1",
+	};
+	int lo = 0, hi = 0;
+	bool got = false;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		struct power_supply *psy;
+		union power_supply_propval val;
+		int ret;
+
+		psy = power_supply_get_by_name(names[i]);
+		if (!psy)
+			continue;
+
+		ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_TEMP,
+						&val);
+		power_supply_put(psy);
+		if (ret)
+			continue;
+
+		if (!got) {
+			lo = val.intval;
+			hi = val.intval;
+			got = true;
+		} else {
+			lo = min(lo, val.intval);
+			hi = max(hi, val.intval);
+		}
+	}
+
+	if (!got)
+		return -ENODATA;
+
+	*t_min = lo;
+	*t_max = hi;
+	return 0;
+}
+
+/* Map stock mca_buckchg_jeita thresholds (0.1 C) to a charge-current limit. */
+static u32 xiamca_jeita_ichg_limit(int t_min, int t_max)
+{
+	u32 limit = U32_MAX;
+
+	if (t_min < -90 || t_max >= 550)
+		return 0;
+
+	if (t_min < 30)
+		limit = min(limit, 660u);
+	else if (t_min < 80)
+		limit = min(limit, 1434u);
+	else if (t_min < 130)
+		limit = min(limit, 2374u);
+
+	if (t_max >= 480)
+		limit = min(limit, 1500u);
+
+	return limit;
+}
+
+static u32 xiamca_jeita_limit_ma(struct xiaomi_mca_chg *ctx, int *t_min,
+				 int *t_max)
+{
+	int ret;
+
+	ret = xiamca_read_cell_temp(t_min, t_max);
+	if (ret) {
+		dev_warn_ratelimited(ctx->dev,
+				     "failed to read cell temperature: %d; use %u mA default\n",
+				     ret, XMCA_JEITA_DEFAULT_MA);
+		return XMCA_JEITA_DEFAULT_MA;
+	}
+
+	return xiamca_jeita_ichg_limit(*t_min, *t_max);
+}
+
+/*
+ * Read the 0x21014 PDO list (7 x 3 x __le32 = 84 bytes) and remember a 9V
+ * Fixed PDO, or a 9V-capable PPS APDO when no fixed option exists.  Only
+ * PDOs with max_mv > 0 && max_ma > 0 are logged.
+ */
+static void xiamca_read_pdos_locked(struct xiaomi_mca_chg *ctx)
+{
+	__le32 raw[XMCA_PD_MAX_PDOS * XMCA_PD_PDO_WORDS];
+	unsigned int i;
+	int ret;
+
+	ctx->pd_9v_kind = XMCA_PD_9V_NONE;
+	ctx->pd_9v_ma = 0;
+
+	ret = xiamca_read_raw(ctx, XMCA_PD_PROP_PDOS, raw, sizeof(raw));
+	if (ret) {
+		dev_warn_ratelimited(ctx->dev, "failed to read PD PDO list: %d\n",
+				     ret);
+		return;
+	}
+
+	for (i = 0; i < XMCA_PD_MAX_PDOS; i++) {
+		u32 min_mv = le32_to_cpu(raw[i * XMCA_PD_PDO_WORDS]);
+		u32 max_mv = le32_to_cpu(raw[i * XMCA_PD_PDO_WORDS + 1]);
+		u32 max_ma = le32_to_cpu(raw[i * XMCA_PD_PDO_WORDS + 2]);
+
+		if (!max_mv || !max_ma)
+			continue;
+
+		dev_info(ctx->dev, "PDO[%u]: %u..%u mV, %u mA\n",
+			 i, min_mv, max_mv, max_ma);
+
+		if (min_mv == XMCA_9V_TARGET_MV &&
+		    max_mv == XMCA_9V_TARGET_MV) {
+			if (ctx->pd_9v_kind != XMCA_PD_9V_FIXED) {
+				ctx->pd_9v_kind = XMCA_PD_9V_FIXED;
+				ctx->pd_9v_ma = max_ma;
+			}
+		} else if (ctx->pd_9v_kind == XMCA_PD_9V_NONE &&
+			   min_mv <= XMCA_9V_TARGET_MV &&
+			   max_mv >= XMCA_9V_TARGET_MV) {
+			ctx->pd_9v_kind = XMCA_PD_9V_PPS;
+			ctx->pd_9v_ma = max_ma;
+		}
+	}
 }
 
 static void xiamca_log_status(struct xiaomi_mca_chg *ctx,
@@ -330,7 +500,9 @@ static void xiamca_sync(struct xiaomi_mca_chg *ctx)
 	struct xiaomi_mca_status cur = {};
 	bool online_ok;
 	bool service_up;
-	u32 icl_ma = max_icl_ma, ichg_ma = max_ichg_ma;
+	u32 icl_ma, ichg_ma;
+	u32 jeita_ma;
+	int t_min = 0, t_max = 0;
 	int ret;
 
 	mutex_lock(&ctx->io_lock);
@@ -363,23 +535,55 @@ static void xiamca_sync(struct xiaomi_mca_chg *ctx)
 	mutex_unlock(&ctx->state_lock);
 	xiamca_log_status(ctx, &cur);
 
+	online_ok = cur.online && cur.vbus_uv >= XMCA_VBUS_ONLINE_MIN_UV;
+	if (!online_ok) {
+		ctx->pd_9v_tried = false;
+		ctx->pd_pdos_done = false;
+		ctx->pd_9v_kind = XMCA_PD_9V_NONE;
+		ctx->pd_9v_ma = 0;
+	}
+
+	if (cur.online && xiamca_is_pd_type(cur.real_type) &&
+	    !ctx->pd_pdos_done) {
+		ctx->pd_pdos_done = true;
+		xiamca_read_pdos_locked(ctx);
+	}
+
 	if (readonly_probe)
 		goto out_unlock;
 
-	online_ok = cur.online && cur.vbus_uv >= XMCA_VBUS_ONLINE_MIN_UV;
 	if (!online_ok) {
 		if (ctx->charging_enabled) {
 			ctx->charging_enabled = false;
 			xiamca_disable_main_chg_locked(ctx);
 		}
-		ctx->pd_9v_tried = false;
 		goto out_unlock;
 	}
 
+	jeita_ma = xiamca_jeita_limit_ma(ctx, &t_min, &t_max);
+	if (ctx->jeita_ichg_ma != jeita_ma) {
+		dev_info(ctx->dev,
+			 "JEITA charge limit: %u mA (t_min=%d t_max=%d)\n",
+			 jeita_ma, t_min, t_max);
+		ctx->jeita_ichg_ma = jeita_ma;
+	}
+	if (!jeita_ma) {
+		dev_warn_ratelimited(ctx->dev,
+				     "JEITA: cell temperature out of range; charging disabled\n");
+		ctx->charging_enabled = false;
+		xiamca_disable_main_chg_locked(ctx);
+		goto out_unlock;
+	}
+
+	icl_ma = min(max_icl_ma, XMCA_5V_ICL_MAX_MA);
+	ichg_ma = min(max_ichg_ma, XMCA_5V_ICHG_MAX_MA);
+	ichg_ma = min(ichg_ma, jeita_ma);
+
 	if (enable_9v_pd && xiamca_is_pd_type(cur.real_type) &&
-	    xiamca_vbus_is_9v(cur.vbus_uv)) {
-		icl_ma = XMCA_9V_ICL_MA;
-		ichg_ma = XMCA_9V_ICHG_MA;
+	    xiamca_vbus_is_9v(cur.vbus_uv) &&
+	    ctx->pd_9v_kind != XMCA_PD_9V_NONE) {
+		icl_ma = min(ctx->pd_9v_ma, XMCA_9V_ICL_MAX_MA);
+		ichg_ma = min(jeita_ma, XMCA_9V_ICHG_MAX_MA);
 	}
 
 	ret = xiamca_apply_charging_locked(ctx, icl_ma, ichg_ma);
@@ -394,19 +598,42 @@ static void xiamca_sync(struct xiaomi_mca_chg *ctx)
 	mutex_unlock(&ctx->state_lock);
 
 	/*
-	 * Ask ADSP PD for the 9V fixed PDO once per plug session; the next poll
-	 * applies 9V current limits only after VBUS is measured at 9V.
+	 * Request the 9V PDO described by the PDO list once per plug session;
+	 * the next poll applies 9V current limits only after VBUS is measured
+	 * at 9V.
 	 */
 	if (enable_9v_pd && xiamca_is_pd_type(cur.real_type) &&
-	    !xiamca_vbus_is_9v(cur.vbus_uv) && !ctx->pd_9v_tried) {
+	    !xiamca_vbus_is_9v(cur.vbus_uv) && !ctx->pd_9v_tried &&
+	    ctx->pd_9v_kind != XMCA_PD_9V_NONE) {
 		ctx->pd_9v_tried = true;
-		ret = xiamca_write_u32_locked(ctx, XMCA_PD_PROP_FIXED_VOLT,
-					      XMCA_9V_TARGET_MV);
-		if (ret)
-			dev_warn(ctx->dev, "failed to request 9V PD PDO: %d\n", ret);
-		else
-			dev_info(ctx->dev, "requested 9V fixed PD PDO (%u mV)\n",
-				 XMCA_9V_TARGET_MV);
+		if (ctx->pd_9v_kind == XMCA_PD_9V_FIXED) {
+			ret = xiamca_write_u32_locked(ctx, XMCA_PD_PROP_FIXED_VOLT,
+						      XMCA_9V_TARGET_MV);
+			if (ret)
+				dev_warn(ctx->dev,
+					 "failed to request 9V fixed PD PDO: %d\n",
+					 ret);
+			else
+				dev_info(ctx->dev,
+					 "requested 9V fixed PD PDO (%u mV)\n",
+					 XMCA_9V_TARGET_MV);
+		} else {
+			u32 pps_ma = min_t(u32, ctx->pd_9v_ma,
+					   XMCA_PD_PPS_MAX_MA);
+			u32 sel = ((XMCA_9V_TARGET_MV / XMCA_PD_PPS_STEP_MV) << 16) |
+				  (pps_ma / XMCA_PD_PPS_STEP_MA);
+
+			ret = xiamca_write_u32_locked(ctx, XMCA_PD_PROP_PPS_SELECT,
+						      sel);
+			if (ret)
+				dev_warn(ctx->dev,
+					 "failed to select 9V PPS APDO: %d\n",
+					 ret);
+			else
+				dev_info(ctx->dev,
+					 "selected 9V PPS APDO (%u mV, %u mA)\n",
+					 XMCA_9V_TARGET_MV, pps_ma);
+		}
 	}
 
 out_unlock:
@@ -518,15 +745,25 @@ static void xiamca_stop(struct xiaomi_mca_chg *ctx, bool remove)
 	if (remove)
 		power_supply_unreg_notifier(&ctx->psy_nb);
 
-	WRITE_ONCE(ctx->dying, true);
 	cancel_delayed_work_sync(&ctx->poll_work);
 	cancel_work_sync(&ctx->event_work);
 
+	/*
+	 * Keep dying clear until the disable transaction completes: the GLINK
+	 * callback drops replies while dying is set, which turns the write
+	 * into a 2 s timeout (-110).  Set dying only after the write is done.
+	 */
 	if (!readonly_probe && READ_ONCE(ctx->service_up)) {
 		mutex_lock(&ctx->io_lock);
 		xiamca_disable_main_chg_locked(ctx);
 		mutex_unlock(&ctx->io_lock);
 	}
+
+	WRITE_ONCE(ctx->dying, true);
+
+	/* Drain work that raced in while dying was still clear. */
+	cancel_delayed_work_sync(&ctx->poll_work);
+	cancel_work_sync(&ctx->event_work);
 }
 
 static int xiamca_probe(struct auxiliary_device *auxdev,
