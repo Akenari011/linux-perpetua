@@ -40,14 +40,24 @@
 #define XMCA_PROP_CHG_EN		0x2003
 #define XMCA_PROP_VTERM			0x2007
 #define XMCA_PROP_VBUS_UV		0x20002
+#define XMCA_PROP_IBUS_UA		0x20004
 #define XMCA_PROP_USB_ONLINE		0x20001
 #define XMCA_PROP_USB_REAL_TYPE	0x2000c
+#define XMCA_PD_PROP_CURRENT_STATE	0x2100e
+#define XMCA_PD_PROP_ADAPTER_ID	0x2100f
+#define XMCA_PD_PROP_USB_VID		0x21010
+#define XMCA_PD_PROP_PRODUCT_VDO	0x21011
 #define XMCA_PD_PROP_ADAPTER_SVID	0x21012
 #define XMCA_PD_PROP_PDOS		0x21014
+#define XMCA_PD_PROP_UVDM_STATE	0x21015
 #define XMCA_PD_PROP_PPS_MAX_CUR	0x21016
 #define XMCA_PD_PROP_PPS_APDO_MAX	0x21017
+#define XMCA_PD_PROP_TYPEC_MODE	0x21018
+#define XMCA_PD_PROP_CC_ORIENTATION	0x21019
 #define XMCA_PD_PROP_PPS_SELECT	0x2101a
 #define XMCA_PD_PROP_FIXED_VOLT	0x2101b
+#define XMCA_PD_PROP_PPS_STATUS	0x2101c
+#define XMCA_PD_PROP_CC_STATUS	0x21026
 
 #define XMCA_PD_MAX_PDOS		7
 #define XMCA_PD_PDO_WORDS		3
@@ -156,6 +166,10 @@ static bool enable_9v_pd = true;
 module_param(enable_9v_pd, bool, 0444);
 MODULE_PARM_DESC(enable_9v_pd, "Allow safe 9V PD/PPS negotiation (default: true)");
 
+static bool test_fixed_9v;
+module_param(test_fixed_9v, bool, 0444);
+MODULE_PARM_DESC(test_fixed_9v, "Test 0x2101b=9000 fixed 9V request for real_type 10/11/12");
+
 /* Caller must hold ctx->io_lock. */
 static int xiamca_xfer_locked(struct xiaomi_mca_chg *ctx, u32 prop_id,
 			      u32 opcode, const void *wbuf, void *rbuf,
@@ -221,6 +235,19 @@ static int xiamca_read_u32_locked(struct xiaomi_mca_chg *ctx, u32 prop_id,
 
 	*val = le32_to_cpu(le);
 	return 0;
+}
+
+/*
+ * Best-effort diagnostic read: a failed read returns 0xffffffff so the
+ * caller can keep going and still print every PD state field.
+ */
+static u32 xiamca_read_u32_or_ffff_locked(struct xiaomi_mca_chg *ctx,
+					  u32 prop_id)
+{
+	u32 val = U32_MAX;
+
+	xiamca_read_u32_locked(ctx, prop_id, &val);
+	return val;
 }
 
 /* Caller must hold ctx->io_lock. */
@@ -385,8 +412,10 @@ static u32 xiamca_jeita_limit_ma(struct xiaomi_mca_chg *ctx, int *t_min,
  */
 static void xiamca_read_pdos_locked(struct xiaomi_mca_chg *ctx, u32 real_type)
 {
-	__le32 raw[XMCA_PD_MAX_PDOS * XMCA_PD_PDO_WORDS];
+	__le32 raw[XMCA_PD_MAX_PDOS * XMCA_PD_PDO_WORDS] = {};
 	u32 svid = 0, pps_apdo_max = 0, pps_max_cur = 0;
+	u32 pe_state, typec_mode, cc_orient, cc_status, uvdm, ibus;
+	u32 adapter_id, usb_vid, product_vdo, pps_status;
 	unsigned int i;
 	int ret;
 
@@ -424,6 +453,12 @@ static void xiamca_read_pdos_locked(struct xiaomi_mca_chg *ctx, u32 real_type)
 		}
 	}
 
+	dev_info(ctx->dev,
+		 "PD raw 0x21014[0..8]: %08x %08x %08x | %08x %08x %08x | %08x %08x %08x\n",
+		 le32_to_cpu(raw[0]), le32_to_cpu(raw[1]), le32_to_cpu(raw[2]),
+		 le32_to_cpu(raw[3]), le32_to_cpu(raw[4]), le32_to_cpu(raw[5]),
+		 le32_to_cpu(raw[6]), le32_to_cpu(raw[7]), le32_to_cpu(raw[8]));
+
 	ret = xiamca_read_u32_locked(ctx, XMCA_PD_PROP_ADAPTER_SVID, &svid);
 	if (!ret)
 		ret = xiamca_read_u32_locked(ctx, XMCA_PD_PROP_PPS_APDO_MAX,
@@ -438,6 +473,24 @@ static void xiamca_read_pdos_locked(struct xiaomi_mca_chg *ctx, u32 real_type)
 		dev_info(ctx->dev,
 			 "PD info: svid=0x%04x pps_apdo_max=%u pps_max_cur=%u mA\n",
 			 svid, pps_apdo_max, pps_max_cur);
+
+	pe_state = xiamca_read_u32_or_ffff_locked(ctx, XMCA_PD_PROP_CURRENT_STATE);
+	typec_mode = xiamca_read_u32_or_ffff_locked(ctx, XMCA_PD_PROP_TYPEC_MODE);
+	cc_orient = xiamca_read_u32_or_ffff_locked(ctx, XMCA_PD_PROP_CC_ORIENTATION);
+	cc_status = xiamca_read_u32_or_ffff_locked(ctx, XMCA_PD_PROP_CC_STATUS);
+	uvdm = xiamca_read_u32_or_ffff_locked(ctx, XMCA_PD_PROP_UVDM_STATE);
+	ibus = xiamca_read_u32_or_ffff_locked(ctx, XMCA_PROP_IBUS_UA);
+	dev_info(ctx->dev,
+		 "PD state: pe_state=%u typec_mode=%u cc_orient=%u cc_status=%u uvdm=%u ibus=%u\n",
+		 pe_state, typec_mode, cc_orient, cc_status, uvdm, ibus);
+
+	adapter_id = xiamca_read_u32_or_ffff_locked(ctx, XMCA_PD_PROP_ADAPTER_ID);
+	usb_vid = xiamca_read_u32_or_ffff_locked(ctx, XMCA_PD_PROP_USB_VID);
+	product_vdo = xiamca_read_u32_or_ffff_locked(ctx, XMCA_PD_PROP_PRODUCT_VDO);
+	pps_status = xiamca_read_u32_or_ffff_locked(ctx, XMCA_PD_PROP_PPS_STATUS);
+	dev_info(ctx->dev,
+		 "PD ids: adapter_id=0x%08x vid=0x%08x vdo=0x%08x pps_status=0x%08x\n",
+		 adapter_id, usb_vid, product_vdo, pps_status);
 
 	if (ctx->pd_9v_kind == XMCA_PD_9V_NONE &&
 	    (real_type == 11 || real_type == 12 || pps_max_cur >= 1000)) {
@@ -634,9 +687,15 @@ static void xiamca_sync(struct xiaomi_mca_chg *ctx)
 	 */
 	if (enable_9v_pd && xiamca_is_pd_type(cur.real_type) &&
 	    !xiamca_vbus_is_9v(cur.vbus_uv) && !ctx->pd_9v_tried &&
-	    ctx->pd_9v_kind != XMCA_PD_9V_NONE) {
+	    (test_fixed_9v || ctx->pd_9v_kind != XMCA_PD_9V_NONE)) {
 		ctx->pd_9v_tried = true;
-		if (ctx->pd_9v_kind == XMCA_PD_9V_FIXED) {
+		if (test_fixed_9v) {
+			ret = xiamca_write_u32_locked(ctx, XMCA_PD_PROP_FIXED_VOLT,
+						      XMCA_9V_TARGET_MV);
+			dev_info(ctx->dev,
+				 "test_fixed_9v: 0x2101b=%u ret=%d\n",
+				 XMCA_9V_TARGET_MV, ret);
+		} else if (ctx->pd_9v_kind == XMCA_PD_9V_FIXED) {
 			ret = xiamca_write_u32_locked(ctx, XMCA_PD_PROP_FIXED_VOLT,
 						      XMCA_9V_TARGET_MV);
 			if (ret)
