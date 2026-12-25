@@ -7,15 +7,33 @@
 //! Probe reproduces the fixed hardware safety limits the vendor driver writes
 //! on a fresh device: protection thresholds, watchdog and 2:1 mode, with
 //! direct charging left disabled (`charge_enable = 0`).  It then performs a
-//! one-shot ADC readout of VBUS, VBAT and TDIE and logs the fault registers.
-//! Enabling the charge pump is left to a dedicated charging policy driver.
+//! one-shot ADC readout of VBUS, IBUS, VBAT, IBAT and TDIE and logs the fault
+//! registers.
+//!
+//! When loaded with `enable_cp=1`, the master pump (`0x6a`) additionally arms a
+//! one-second delayed work loop implementing a conservative 2:1 charge pump
+//! PPS fast-charge loop on top of the coordination helpers exported by
+//! `xiaomi_mca_chg`.  The slave pump (`0x6c`) keeps the probe-only safety
+//! initialisation.  With the default `enable_cp=0` the driver only probes and
+//! never enables direct charging.
 
-use kernel::{device::Core, error::code::ENODEV, i2c, of, prelude::*};
+use kernel::{
+    bindings,
+    device::{Core, DeviceContext},
+    error::code::{EIO, ENODEV},
+    i2c, of,
+    prelude::*,
+    sync::{aref::ARef, new_mutex, Arc, Mutex},
+    time::{delay, msecs_to_jiffies, Delta},
+    workqueue::{self, impl_has_delayed_work, new_delayed_work, DelayedWork, WorkItem},
+};
 
 /// Device identification register.
 const REG_DEVICE_ID: u8 = 0x22;
 /// Expected device identification value.
 const SC8541_DEVICE_ID: u8 = 0x41;
+/// I2C address of the master charge pump (the slave sits at `0x6c`).
+const MASTER_ADDR: u16 = 0x6a;
 
 /// Register addresses used by the driver.
 ///
@@ -42,15 +60,23 @@ const REG_12: u8 = 0x12;
 const REG_20: u8 = 0x20;
 const REG_ADC_CTRL: u8 = 0x23;
 
+/// IBUS ADC result, high then low byte.
+const REG_IBUS_ADC_H: u8 = 0x25;
+const REG_IBUS_ADC_L: u8 = 0x26;
 /// VBUS ADC result, high then low byte.
 const REG_VBUS_ADC_H: u8 = 0x27;
 const REG_VBUS_ADC_L: u8 = 0x28;
 /// VBAT ADC result, high then low byte.
 const REG_VBAT_ADC_H: u8 = 0x2F;
 const REG_VBAT_ADC_L: u8 = 0x30;
+/// IBAT ADC result, high then low byte.
+const REG_IBAT_ADC_H: u8 = 0x31;
+const REG_IBAT_ADC_L: u8 = 0x32;
 /// TDIE ADC result, high then low byte.
 const REG_TDIE_ADC_H: u8 = 0x37;
 const REG_TDIE_ADC_L: u8 = 0x38;
+/// OVPGATE control: bit 6 is the manual enable, bit 5 enables the gate.
+const REG_OVPGATE_CTRL: u8 = 0x40;
 
 /// Fault status registers sampled once at the end of probe.
 const REG_FAULT_15: u8 = 0x15;
@@ -64,6 +90,49 @@ const CHARGE_ENABLE: u8 = 0x10;
 const CHARGE_PUMP_ENABLE: u8 = 0x80;
 /// ADC enable bit of `REG_ADC_CTRL` (bit 7).
 const ADC_ENABLE: u8 = 0x80;
+/// Manual enable bit of `REG_OVPGATE_CTRL` (bit 6).
+const OVPGATE_MANUAL_EN: u8 = 0x40;
+/// OVPGATE enable bit of `REG_OVPGATE_CTRL` (bit 5).
+const OVPGATE_EN: u8 = 0x20;
+
+/// Period of the 2:1 charge pump control loop.
+const CP_POLL_INTERVAL_MS: u32 = 1000;
+/// Number of loop ticks between telemetry log lines.
+const CP_TELEMETRY_INTERVAL_TICKS: u32 = 5;
+/// Delay after enabling the ADC before conversions are trusted.
+const CP_ADC_SETTLE_MS: i64 = 300;
+/// Cooldown ticks after a stop before another start attempt is allowed.
+const CP_RESTART_COOLDOWN_TICKS: u32 = 5;
+
+/// Runtime clamp for the `target_ibus_ma` module parameter.
+const TARGET_IBUS_MIN_MA: u32 = 1500;
+const TARGET_IBUS_MAX_MA: u32 = 4500;
+/// Maximum PPS current requested from the adapter (single pump hardware OCP is 4000 mA).
+const PPS_REQ_MAX_MA: u32 = 3500;
+/// PPS capability and voltage limits.
+const PPS_MIN_VOLTAGE_MV: u32 = 9000;
+const PPS_MIN_CURRENT_MA: u32 = 2000;
+const PPS_START_FLOOR_MV: u32 = 7200;
+const PPS_LOOP_FLOOR_MV: u32 = 7000;
+const PPS_CEIL_MV: u32 = 10200;
+const PPS_STEP_MV: u32 = 20;
+/// Initial PPS voltage headroom above twice the highest cell voltage.
+const PPS_START_OFFSET_MV: u32 = 300;
+/// Closed-loop PPS voltage step.
+const PPS_LOOP_STEP_MV: u32 = 40;
+
+/// Cell voltage, state of charge and temperature limits (temperatures are in 0.1 C).
+const CELL_VBAT_MIN_MV: u32 = 3300;
+const CELL_VBAT_MAX_MV: u32 = 4380;
+const CELL_VBAT_STOP_MV: u32 = 4400;
+const CELL_SOC_MAX: i32 = 85;
+const CELL_TEMP_MIN: i32 = 130;
+const CELL_TEMP_MAX: i32 = 450;
+
+/// Pump VBUS and die temperature limits.
+const CP_VBUS_MIN_MV: u32 = 6500;
+const CP_VBUS_MAX_MV: u32 = 11500;
+const CP_TDIE_MAX_C: u16 = 90;
 
 /// A read-modify-write update of one register field.
 #[derive(Clone, Copy)]
@@ -117,55 +186,96 @@ const SAFETY_LIMITS: [FieldUpdate; 19] = [
 ];
 
 /// Read-modify-write `mask` to `value` in one register.
-fn update_bits(dev: &i2c::I2cClient<Core<'_>>, reg: u8, mask: u8, value: u8) -> Result {
+fn update_bits<Ctx: DeviceContext>(
+    dev: &i2c::I2cClient<Ctx>,
+    reg: u8,
+    mask: u8,
+    value: u8,
+) -> Result {
     let old = dev.smbus_read_byte_data(reg)?;
     let new = (old & !mask) | (value & mask);
     dev.smbus_write_byte_data(reg, new)
 }
 
-fn set_bits(dev: &i2c::I2cClient<Core<'_>>, reg: u8, bits: u8) -> Result {
+fn set_bits<Ctx: DeviceContext>(dev: &i2c::I2cClient<Ctx>, reg: u8, bits: u8) -> Result {
     update_bits(dev, reg, bits, bits)
 }
 
-fn clear_bits(dev: &i2c::I2cClient<Core<'_>>, reg: u8, bits: u8) -> Result {
+fn clear_bits<Ctx: DeviceContext>(dev: &i2c::I2cClient<Ctx>, reg: u8, bits: u8) -> Result {
     update_bits(dev, reg, bits, 0)
 }
 
-fn program_safety_limits(dev: &i2c::I2cClient<Core<'_>>) -> Result {
+fn program_safety_limits<Ctx: DeviceContext>(dev: &i2c::I2cClient<Ctx>) -> Result {
     for update in &SAFETY_LIMITS {
         update_bits(dev, update.reg, update.mask, update.value)?;
     }
     Ok(())
 }
 
-/// Decoded one-shot ADC measurements.
+/// Enable or disable OVPGATE following the vendor `sc8541_enable_ovpgate`
+/// sequence: set the manual enable bit first, then set or clear the OVPGATE
+/// enable bit and verify the readback.
+fn set_ovpgate<Ctx: DeviceContext>(dev: &i2c::I2cClient<Ctx>, enable: bool) -> Result {
+    set_bits(dev, REG_OVPGATE_CTRL, OVPGATE_MANUAL_EN)?;
+    if enable {
+        set_bits(dev, REG_OVPGATE_CTRL, OVPGATE_EN)?;
+    } else {
+        clear_bits(dev, REG_OVPGATE_CTRL, OVPGATE_EN)?;
+    }
+
+    let value = dev.smbus_read_byte_data(REG_OVPGATE_CTRL)?;
+    if (value & OVPGATE_EN != 0) != enable {
+        dev_warn!(
+            dev.as_ref(),
+            "SC8541: OVPGATE readback mismatch: 0x40=0x{:02x}, expected enable={}\n",
+            value,
+            enable
+        );
+        return Err(EIO);
+    }
+    Ok(())
+}
+
+/// Decoded ADC measurements.
 struct Telemetry {
     vbus_mv: u32,
+    ibus_ma: u32,
     vbat_mv: u32,
+    ibat_ma: u32,
     tdie_c: u16,
 }
 
-fn read_adc(dev: &i2c::I2cClient<Core<'_>>, high_reg: u8, low_reg: u8) -> Result<u16> {
+fn read_adc<Ctx: DeviceContext>(
+    dev: &i2c::I2cClient<Ctx>,
+    high_reg: u8,
+    low_reg: u8,
+) -> Result<u16> {
     let high = dev.smbus_read_byte_data(high_reg)? as u16;
     let low = dev.smbus_read_byte_data(low_reg)? as u16;
 
     Ok((high << 8) | low)
 }
 
-fn read_telemetry(dev: &i2c::I2cClient<Core<'_>>) -> Result<Telemetry> {
+fn read_telemetry<Ctx: DeviceContext>(dev: &i2c::I2cClient<Ctx>) -> Result<Telemetry> {
     let vbus = read_adc(dev, REG_VBUS_ADC_H, REG_VBUS_ADC_L)?;
+    let ibus = read_adc(dev, REG_IBUS_ADC_H, REG_IBUS_ADC_L)?;
     let vbat = read_adc(dev, REG_VBAT_ADC_H, REG_VBAT_ADC_L)?;
+    let ibat = read_adc(dev, REG_IBAT_ADC_H, REG_IBAT_ADC_L)?;
     let tdie = read_adc(dev, REG_TDIE_ADC_H, REG_TDIE_ADC_L)?;
 
     Ok(Telemetry {
-        // VBUS: raw * 375 / 100 mV; VBAT: raw * 125 / 100 mV; TDIE: raw >> 1 C.
+        // VBUS: raw * 375 / 100 mV; IBUS: raw * 25 / 10 mA;
+        // VBAT: raw * 125 / 100 mV; IBAT: raw * 3125 / 1000 mA;
+        // TDIE: raw >> 1 C.
         vbus_mv: u32::from(vbus) * 375 / 100,
+        ibus_ma: u32::from(ibus) * 25 / 10,
         vbat_mv: u32::from(vbat) * 125 / 100,
+        ibat_ma: u32::from(ibat) * 3125 / 1000,
         tdie_c: tdie >> 1,
     })
 }
 
-fn read_faults(dev: &i2c::I2cClient<Core<'_>>) -> Result<[u8; 4]> {
+fn read_faults<Ctx: DeviceContext>(dev: &i2c::I2cClient<Ctx>) -> Result<[u8; 4]> {
     Ok([
         dev.smbus_read_byte_data(REG_FAULT_15)?,
         dev.smbus_read_byte_data(REG_FAULT_17)?,
@@ -175,7 +285,7 @@ fn read_faults(dev: &i2c::I2cClient<Core<'_>>) -> Result<[u8; 4]> {
 }
 
 /// Enable the ADC for one readout, log the result and disable it again.
-fn report_telemetry(dev: &i2c::I2cClient<Core<'_>>, id: u8) -> Result {
+fn report_telemetry<Ctx: DeviceContext>(dev: &i2c::I2cClient<Ctx>, id: u8) -> Result {
     set_bits(dev, REG_ADC_CTRL, ADC_ENABLE)?;
 
     let telemetry = read_telemetry(dev);
@@ -188,11 +298,13 @@ fn report_telemetry(dev: &i2c::I2cClient<Core<'_>>, id: u8) -> Result {
 
     dev_info!(
         dev.as_ref(),
-        "SC8541 at 0x{:02x}: id=0x{:02x}, VBUS={} mV, VBAT={} mV, TDIE={} C, faults 0x15=0x{:02x} 0x17=0x{:02x} 0x18=0x{:02x} 0x19=0x{:02x}\n",
+        "SC8541 at 0x{:02x}: id=0x{:02x}, VBUS={} mV, IBUS={} mA, VBAT={} mV, IBAT={} mA, TDIE={} C, faults 0x15=0x{:02x} 0x17=0x{:02x} 0x18=0x{:02x} 0x19=0x{:02x}\n",
         dev.addr(),
         id,
         telemetry.vbus_mv,
+        telemetry.ibus_ma,
         telemetry.vbat_mv,
+        telemetry.ibat_ma,
         telemetry.tdie_c,
         faults[0],
         faults[1],
@@ -203,7 +315,7 @@ fn report_telemetry(dev: &i2c::I2cClient<Core<'_>>, id: u8) -> Result {
 }
 
 /// Put the charger into its safe state: charging off and ADC off.
-fn quiesce(dev: &i2c::I2cClient<Core<'_>>) {
+fn quiesce<Ctx: DeviceContext>(dev: &i2c::I2cClient<Ctx>) {
     // 0x0F &= ~0x10: clear the charge enable bit.
     if let Err(err) = clear_bits(dev, REG_CHARGE_CTRL, CHARGE_ENABLE) {
         dev_warn!(
@@ -215,6 +327,615 @@ fn quiesce(dev: &i2c::I2cClient<Core<'_>>) {
     // 0x23 &= ~0x80: clear the ADC enable bit.
     if let Err(err) = clear_bits(dev, REG_ADC_CTRL, ADC_ENABLE) {
         dev_warn!(dev.as_ref(), "SC8541: failed to disable ADC: {:?}\n", err);
+    }
+}
+
+// Coordination helpers exported by `xiaomi_mca_chg` (EXPORT_SYMBOL_GPL).
+extern "C" {
+    fn xiamca_pps_get_status(
+        pps_min_mv: *mut u32,
+        pps_max_mv: *mut u32,
+        pps_max_ma: *mut u32,
+        vbus_uv: *mut u32,
+        t_min: *mut i32,
+        t_max: *mut i32,
+    ) -> i32;
+    fn xiamca_pps_select(mv: u32, ma: u32) -> i32;
+    fn xiamca_buck_hold(hold: bool) -> i32;
+    fn xiamca_read_cells(vbat_min_mv: *mut u32, vbat_max_mv: *mut u32, soc_max: *mut i32) -> i32;
+}
+
+/// Convert a C-style return value (0 or negative errno) into a [`Result`].
+fn check_ret(ret: i32) -> Result {
+    if ret == 0 {
+        Ok(())
+    } else {
+        Err(Error::from_errno(if ret < 0 { ret } else { -ret }))
+    }
+}
+
+struct PpsStatus {
+    min_mv: u32,
+    max_mv: u32,
+    max_ma: u32,
+    vbus_uv: u32,
+    t_min: i32,
+    t_max: i32,
+}
+
+fn pps_get_status() -> Result<PpsStatus> {
+    let mut min_mv = 0;
+    let mut max_mv = 0;
+    let mut max_ma = 0;
+    let mut vbus_uv = 0;
+    let mut t_min = 0;
+    let mut t_max = 0;
+
+    // SAFETY: All output pointers are valid, writable and point to distinct local variables.
+    // The exported helper only writes through them and may sleep.
+    let ret = unsafe {
+        xiamca_pps_get_status(
+            &mut min_mv,
+            &mut max_mv,
+            &mut max_ma,
+            &mut vbus_uv,
+            &mut t_min,
+            &mut t_max,
+        )
+    };
+    check_ret(ret)?;
+
+    Ok(PpsStatus {
+        min_mv,
+        max_mv,
+        max_ma,
+        vbus_uv,
+        t_min,
+        t_max,
+    })
+}
+
+fn pps_select(mv: u32, ma: u32) -> Result {
+    // SAFETY: The exported helper only reads its scalar arguments and may sleep.
+    let ret = unsafe { xiamca_pps_select(mv, ma) };
+    check_ret(ret)
+}
+
+fn buck_hold(hold: bool) -> Result {
+    // SAFETY: The exported helper only reads its scalar argument and may sleep.
+    let ret = unsafe { xiamca_buck_hold(hold) };
+    check_ret(ret)
+}
+
+struct Cells {
+    vbat_min_mv: u32,
+    vbat_max_mv: u32,
+    soc_max: i32,
+}
+
+fn read_cells() -> Result<Cells> {
+    let mut vbat_min_mv = 0;
+    let mut vbat_max_mv = 0;
+    let mut soc_max = 0;
+
+    // SAFETY: All output pointers are valid, writable and point to distinct local variables.
+    let ret = unsafe { xiamca_read_cells(&mut vbat_min_mv, &mut vbat_max_mv, &mut soc_max) };
+    check_ret(ret)?;
+
+    Ok(Cells {
+        vbat_min_mv,
+        vbat_max_mv,
+        soc_max,
+    })
+}
+
+/// Loop state protected by the per-device mutex.
+struct CpControl {
+    /// Set by unbind/shutdown; prevents the loop from running or requeueing.
+    stopped: bool,
+    /// Whether the periodic work item was ever queued.
+    started: bool,
+    /// Whether the 2:1 charge pump is currently enabled.
+    active: bool,
+    /// Last requested PPS voltage (mV).
+    v_req_mv: u32,
+    /// Loop tick counter used to pace telemetry logs.
+    ticks: u32,
+    /// Remaining ticks before another start attempt is allowed.
+    cooldown_ticks: u32,
+    /// Last admission failure reason, used to avoid log spam.
+    last_idle_reason: &'static str,
+}
+
+impl CpControl {
+    const fn new() -> Self {
+        Self {
+            stopped: false,
+            started: false,
+            active: false,
+            v_req_mv: 0,
+            ticks: 0,
+            cooldown_ticks: 0,
+            last_idle_reason: "",
+        }
+    }
+}
+
+/// Per-device driver data.  The master pump's `Arc<Sc8541Data>` is also the
+/// work item pointer, so the delayed work and teardown share one object
+/// without any global I2C pointer.
+#[pin_data]
+struct Sc8541Data {
+    idev: ARef<i2c::I2cClient>,
+    #[pin]
+    work: DelayedWork<Sc8541Data>,
+    #[pin]
+    control: Mutex<CpControl>,
+}
+
+impl_has_delayed_work! {
+    impl HasDelayedWork<Sc8541Data> for Sc8541Data { self.work }
+}
+
+impl WorkItem for Sc8541Data {
+    type Pointer = Arc<Sc8541Data>;
+
+    fn run(this: Arc<Self>) {
+        cp_tick(this);
+    }
+}
+
+/// Snapshot of the admission inputs.
+struct Admission {
+    pps: PpsStatus,
+    cells: Cells,
+}
+
+/// Check every admission condition before allowing the 2:1 charge pump to start.
+fn check_admission() -> Result<Admission, &'static str> {
+    if module_parameters::enable_cp.value() == 0 {
+        return Err("enable_cp=0");
+    }
+
+    let pps = pps_get_status().map_err(|_| "xiamca_pps_get_status failed")?;
+    if pps.max_mv < PPS_MIN_VOLTAGE_MV {
+        return Err("PPS max voltage < 9000 mV");
+    }
+    if pps.max_ma < PPS_MIN_CURRENT_MA {
+        return Err("PPS max current < 2000 mA");
+    }
+
+    let cells = read_cells().map_err(|_| "xiamca_read_cells failed")?;
+    if cells.vbat_min_mv < CELL_VBAT_MIN_MV {
+        return Err("vbat_min < 3300 mV");
+    }
+    if cells.vbat_max_mv > CELL_VBAT_MAX_MV {
+        return Err("vbat_max > 4380 mV");
+    }
+    if cells.soc_max >= CELL_SOC_MAX {
+        return Err("soc_max >= 85%");
+    }
+
+    if pps.t_min < CELL_TEMP_MIN {
+        return Err("cell temp < 13 C");
+    }
+    if pps.t_max > CELL_TEMP_MAX {
+        return Err("cell temp > 45 C");
+    }
+
+    Ok(Admission { pps, cells })
+}
+
+/// Round a voltage down to the 20 mV PPS step.
+fn round_down_pps_step(mv: u32) -> u32 {
+    mv - mv % PPS_STEP_MV
+}
+
+/// Stop the 2:1 charge pump and return the main charger to `xiaomi_mca_chg`.
+fn stop_cp<Ctx: DeviceContext>(dev: &i2c::I2cClient<Ctx>, ctrl: &mut CpControl, reason: &str) {
+    // 0x0F &= ~0x10: disable the charge path first.
+    if let Err(err) = clear_bits(dev, REG_CHARGE_CTRL, CHARGE_ENABLE) {
+        dev_warn!(
+            dev.as_ref(),
+            "SC8541: failed to disable charge: {:?}\n",
+            err
+        );
+    }
+    // 0x40: set bit 6 then clear bit 5, with readback verification.
+    if let Err(err) = set_ovpgate(dev, false) {
+        dev_warn!(
+            dev.as_ref(),
+            "SC8541: failed to disable OVPGATE: {:?}\n",
+            err
+        );
+    }
+    // 0x23 &= ~0x80: disable the ADC.
+    if let Err(err) = clear_bits(dev, REG_ADC_CTRL, ADC_ENABLE) {
+        dev_warn!(dev.as_ref(), "SC8541: failed to disable ADC: {:?}\n", err);
+    }
+    // Release the main buck back to xiaomi_mca_chg.
+    if let Err(err) = buck_hold(false) {
+        dev_warn!(
+            dev.as_ref(),
+            "SC8541: failed to release main buck: {:?}\n",
+            err
+        );
+    }
+
+    let was_active = ctrl.active;
+    ctrl.active = false;
+    ctrl.v_req_mv = 0;
+    ctrl.last_idle_reason = "";
+    ctrl.cooldown_ticks = CP_RESTART_COOLDOWN_TICKS;
+
+    if was_active {
+        dev_warn!(
+            dev.as_ref(),
+            "SC8541: 2:1 charge pump stopped: {}\n",
+            reason
+        );
+    } else {
+        dev_info!(
+            dev.as_ref(),
+            "SC8541: 2:1 charge pump start rolled back: {}\n",
+            reason
+        );
+    }
+}
+
+/// Idle -> Active transition: hold the main buck, negotiate PPS, enable the
+/// ADC and OVPGATE, verify health and finally enable the 2:1 charge path.
+fn start_cp<Ctx: DeviceContext>(
+    dev: &i2c::I2cClient<Ctx>,
+    ctrl: &mut CpControl,
+    adm: &Admission,
+) -> Result<(), &'static str> {
+    // 1. Hold the main buck so xiaomi_mca_chg leaves the buck alone.
+    if let Err(err) = buck_hold(true) {
+        dev_warn!(dev.as_ref(), "SC8541: buck hold failed: {:?}\n", err);
+        stop_cp(dev, ctrl, "failed to hold main buck");
+        return Err("failed to hold main buck");
+    }
+
+    // 2. Request an initial PPS voltage with 300 mV headroom above 2 * VBAT.
+    let hi = adm.pps.max_mv.min(PPS_CEIL_MV);
+    let v_req = round_down_pps_step(
+        (2 * adm.cells.vbat_max_mv + PPS_START_OFFSET_MV).clamp(PPS_START_FLOOR_MV, hi),
+    );
+    let ma = adm.pps.max_ma.min(PPS_REQ_MAX_MA);
+    if let Err(err) = pps_select(v_req, ma) {
+        dev_warn!(
+            dev.as_ref(),
+            "SC8541: initial PPS select ({} mV / {} mA) failed: {:?}\n",
+            v_req,
+            ma,
+            err
+        );
+        stop_cp(dev, ctrl, "initial PPS select failed");
+        return Err("initial PPS select failed");
+    }
+
+    // 3. Enable ADC, let conversions settle, then enable OVPGATE.
+    if let Err(err) = set_bits(dev, REG_ADC_CTRL, ADC_ENABLE) {
+        dev_warn!(dev.as_ref(), "SC8541: failed to enable ADC: {:?}\n", err);
+        stop_cp(dev, ctrl, "ADC enable failed");
+        return Err("ADC enable failed");
+    }
+    delay::fsleep(Delta::from_millis(CP_ADC_SETTLE_MS));
+    if let Err(err) = set_ovpgate(dev, true) {
+        dev_warn!(
+            dev.as_ref(),
+            "SC8541: failed to enable OVPGATE: {:?}\n",
+            err
+        );
+        stop_cp(dev, ctrl, "OVPGATE enable failed");
+        return Err("OVPGATE enable failed");
+    }
+
+    // 4. Verify the pump is healthy before enabling the charge path.
+    let telemetry = match read_telemetry(dev) {
+        Ok(telemetry) => telemetry,
+        Err(err) => {
+            dev_warn!(
+                dev.as_ref(),
+                "SC8541: ADC read failed during start: {:?}\n",
+                err
+            );
+            stop_cp(dev, ctrl, "ADC read failed during start");
+            return Err("ADC read failed during start");
+        }
+    };
+    let faults = match read_faults(dev) {
+        Ok(faults) => faults,
+        Err(err) => {
+            dev_warn!(
+                dev.as_ref(),
+                "SC8541: fault read failed during start: {:?}\n",
+                err
+            );
+            stop_cp(dev, ctrl, "fault read failed during start");
+            return Err("fault read failed during start");
+        }
+    };
+    if (faults[2] | faults[3]) != 0 {
+        dev_warn!(
+            dev.as_ref(),
+            "SC8541: fault after OVPGATE enable: 0x18=0x{:02x} 0x19=0x{:02x}\n",
+            faults[2],
+            faults[3]
+        );
+        stop_cp(dev, ctrl, "fault register non-zero before charge enable");
+        return Err("fault register non-zero before charge enable");
+    }
+    if telemetry.tdie_c >= CP_TDIE_MAX_C {
+        dev_warn!(
+            dev.as_ref(),
+            "SC8541: TDIE {} C >= 90 C before charge enable\n",
+            telemetry.tdie_c
+        );
+        stop_cp(dev, ctrl, "TDIE too hot before charge enable");
+        return Err("TDIE too hot before charge enable");
+    }
+    if !(CP_VBUS_MIN_MV..=CP_VBUS_MAX_MV).contains(&telemetry.vbus_mv) {
+        dev_warn!(
+            dev.as_ref(),
+            "SC8541: VBUS {} mV outside 6500..11500 mV before charge enable\n",
+            telemetry.vbus_mv
+        );
+        stop_cp(dev, ctrl, "VBUS out of range before charge enable");
+        return Err("VBUS out of range before charge enable");
+    }
+
+    // 5. Enable the 2:1 charge path and verify bit 4 readback.
+    if let Err(err) = set_bits(dev, REG_CHARGE_CTRL, CHARGE_ENABLE) {
+        dev_warn!(
+            dev.as_ref(),
+            "SC8541: failed to enable charge path: {:?}\n",
+            err
+        );
+        stop_cp(dev, ctrl, "charge enable failed");
+        return Err("charge enable failed");
+    }
+    let value = match dev.smbus_read_byte_data(REG_CHARGE_CTRL) {
+        Ok(value) => value,
+        Err(err) => {
+            dev_warn!(
+                dev.as_ref(),
+                "SC8541: charge enable readback failed: {:?}\n",
+                err
+            );
+            stop_cp(dev, ctrl, "charge enable readback failed");
+            return Err("charge enable readback failed");
+        }
+    };
+    if value & CHARGE_ENABLE == 0 {
+        dev_warn!(
+            dev.as_ref(),
+            "SC8541: charge enable readback mismatch: 0x0F=0x{:02x}\n",
+            value
+        );
+        stop_cp(dev, ctrl, "charge enable readback mismatch");
+        return Err("charge enable readback mismatch");
+    }
+
+    let target_ma = module_parameters::target_ibus_ma
+        .value()
+        .clamp(TARGET_IBUS_MIN_MA, TARGET_IBUS_MAX_MA)
+        .min(ma);
+
+    ctrl.active = true;
+    ctrl.v_req_mv = v_req;
+    ctrl.ticks = 0;
+    ctrl.last_idle_reason = "";
+
+    dev_info!(
+        dev.as_ref(),
+        "SC8541: 2:1 charge pump started: PPS {} mV / {} mA (range {}..{} mV, max {} mA), VBUS={} mV (ADSP {} uV), IBUS={} mA, VBAT(adc)={} mV, IBAT={} mA, TDIE={} C, cells {}..{} mV, SOC={}%, cell temp {}..{} (0.1C), target IBUS={} mA\n",
+        v_req,
+        ma,
+        adm.pps.min_mv,
+        adm.pps.max_mv,
+        adm.pps.max_ma,
+        telemetry.vbus_mv,
+        adm.pps.vbus_uv,
+        telemetry.ibus_ma,
+        telemetry.vbat_mv,
+        telemetry.ibat_ma,
+        telemetry.tdie_c,
+        adm.cells.vbat_min_mv,
+        adm.cells.vbat_max_mv,
+        adm.cells.soc_max,
+        adm.pps.t_min,
+        adm.pps.t_max,
+        target_ma,
+    );
+    Ok(())
+}
+
+/// Active-state one-second control tick: verify all safety conditions and
+/// steer the PPS voltage by +/-40 mV to track the target IBUS current.
+fn active_tick<Ctx: DeviceContext>(
+    dev: &i2c::I2cClient<Ctx>,
+    ctrl: &mut CpControl,
+) -> Result<(), &'static str> {
+    let pps = pps_get_status().map_err(|_| "xiamca_pps_get_status failed")?;
+    if pps.max_mv < PPS_MIN_VOLTAGE_MV {
+        return Err("PPS max voltage < 9000 mV");
+    }
+    if pps.max_ma < PPS_MIN_CURRENT_MA {
+        return Err("PPS max current < 2000 mA");
+    }
+
+    let cells = read_cells().map_err(|_| "xiamca_read_cells failed")?;
+    let telemetry = read_telemetry(dev).map_err(|_| "ADC read failed")?;
+    let f18 = dev
+        .smbus_read_byte_data(REG_FAULT_18)
+        .map_err(|_| "fault 0x18 read failed")?;
+    let f19 = dev
+        .smbus_read_byte_data(REG_FAULT_19)
+        .map_err(|_| "fault 0x19 read failed")?;
+
+    if cells.vbat_max_mv >= CELL_VBAT_STOP_MV {
+        return Err("vbat_max >= 4400 mV");
+    }
+    if cells.soc_max >= CELL_SOC_MAX {
+        return Err("soc_max >= 85%");
+    }
+    if pps.t_min < CELL_TEMP_MIN {
+        return Err("cell temp < 13 C");
+    }
+    if pps.t_max >= CELL_TEMP_MAX {
+        return Err("cell temp >= 45 C");
+    }
+    if telemetry.tdie_c >= CP_TDIE_MAX_C {
+        return Err("TDIE >= 90 C");
+    }
+    if (f18 | f19) != 0 {
+        return Err("fault register non-zero");
+    }
+    if telemetry.vbus_mv < CP_VBUS_MIN_MV || telemetry.vbus_mv > CP_VBUS_MAX_MV {
+        return Err("VBUS out of 6500..11500 mV");
+    }
+
+    let target_param = module_parameters::target_ibus_ma
+        .value()
+        .clamp(TARGET_IBUS_MIN_MA, TARGET_IBUS_MAX_MA);
+    let pps_ma = pps.max_ma.min(PPS_REQ_MAX_MA);
+    let target_ma = target_param.min(pps_ma);
+
+    let mut v_req = ctrl.v_req_mv;
+    if telemetry.ibus_ma < target_ma {
+        v_req = v_req.saturating_add(PPS_LOOP_STEP_MV);
+    } else if telemetry.ibus_ma > target_ma {
+        v_req = v_req.saturating_sub(PPS_LOOP_STEP_MV);
+    }
+
+    let pps_hi = pps.max_mv.min(PPS_CEIL_MV);
+    v_req = round_down_pps_step(v_req.clamp(PPS_LOOP_FLOOR_MV, pps_hi));
+    ctrl.v_req_mv = v_req;
+
+    pps_select(v_req, pps_ma).map_err(|_| "xiamca_pps_select failed")?;
+
+    if ctrl.ticks % CP_TELEMETRY_INTERVAL_TICKS == 0 {
+        dev_info!(
+            dev.as_ref(),
+            "SC8541: CP telemetry: PPS {} mV / {} mA (range {}..{} mV, max {} mA), VBUS={} mV (ADSP {} uV), IBUS={} mA (target {}), VBAT(adc)={} mV, IBAT={} mA, TDIE={} C, cells {}..{} mV, SOC={}%, temp {}..{} (0.1C), faults 0x18=0x{:02x} 0x19=0x{:02x}\n",
+            v_req,
+            pps_ma,
+            pps.min_mv,
+            pps.max_mv,
+            pps.max_ma,
+            telemetry.vbus_mv,
+            pps.vbus_uv,
+            telemetry.ibus_ma,
+            target_ma,
+            telemetry.vbat_mv,
+            telemetry.ibat_ma,
+            telemetry.tdie_c,
+            cells.vbat_min_mv,
+            cells.vbat_max_mv,
+            cells.soc_max,
+            pps.t_min,
+            pps.t_max,
+            f18,
+            f19,
+        );
+    }
+
+    Ok(())
+}
+
+/// Periodic delayed work callback.
+fn cp_tick(data: Arc<Sc8541Data>) {
+    let dev: &i2c::I2cClient = &data.idev;
+    let mut ctrl = data.control.lock();
+
+    if ctrl.stopped {
+        return;
+    }
+
+    if module_parameters::enable_cp.value() == 0 {
+        if ctrl.active {
+            stop_cp(dev, &mut ctrl, "enable_cp=0");
+        }
+        ctrl.started = false;
+        return;
+    }
+
+    if ctrl.active {
+        if let Err(reason) = active_tick(dev, &mut ctrl) {
+            stop_cp(dev, &mut ctrl, reason);
+        }
+    } else if ctrl.cooldown_ticks > 0 {
+        ctrl.cooldown_ticks -= 1;
+    } else {
+        match check_admission() {
+            Ok(adm) => {
+                if let Err(reason) = start_cp(dev, &mut ctrl, &adm) {
+                    ctrl.last_idle_reason = reason;
+                }
+            }
+            Err(reason) => {
+                if ctrl.last_idle_reason != reason {
+                    dev_info!(
+                        dev.as_ref(),
+                        "SC8541: waiting to start 2:1 charge pump: {}\n",
+                        reason
+                    );
+                    ctrl.last_idle_reason = reason;
+                }
+            }
+        }
+    }
+
+    ctrl.ticks = ctrl.ticks.wrapping_add(1);
+
+    // Requeue while still holding the lock so teardown cannot cancel between the check and
+    // the enqueue.
+    if !ctrl.stopped {
+        let _ = workqueue::system_dfl()
+            .enqueue_delayed(data.clone(), msecs_to_jiffies(CP_POLL_INTERVAL_MS));
+    }
+}
+
+/// Cancel the embedded delayed work and wait for a running tick to finish.
+fn cancel_delayed_work_sync(data: &Sc8541Data) {
+    // SAFETY: `data.work` is a pinned, initialised `DelayedWork` that stays alive for the
+    // duration of this call. `DelayedWork` is `#[repr(transparent)]` over
+    // `bindings::delayed_work`, so the pointer cast is valid. This is only called from the
+    // sleepable unbind/shutdown paths, never from the work item itself.
+    let ptr = core::ptr::from_ref(&data.work)
+        .cast_mut()
+        .cast::<bindings::delayed_work>();
+    unsafe {
+        let _ = bindings::cancel_delayed_work_sync(ptr);
+    }
+}
+
+/// Stop the periodic loop and put the pump into its safe state.
+fn cp_teardown<'bound>(
+    idev: &'bound i2c::I2cClient<Core<'_>>,
+    this: Pin<&Arc<Sc8541Data>>,
+    reason: &str,
+) {
+    let data: &Sc8541Data = &**this;
+
+    let started = {
+        let mut ctrl = data.control.lock();
+        ctrl.stopped = true;
+        ctrl.started
+    };
+
+    if started {
+        cancel_delayed_work_sync(data);
+    }
+
+    let mut ctrl = data.control.lock();
+    ctrl.started = false;
+    if ctrl.active {
+        stop_cp(idev, &mut ctrl, reason);
+    } else {
+        quiesce(idev);
     }
 }
 
@@ -232,14 +953,14 @@ kernel::of_device_table! {
 
 impl i2c::Driver for Sc8541Charger {
     type IdInfo = ();
-    type Data<'bound> = Self;
+    type Data<'bound> = Arc<Sc8541Data>;
 
     const OF_ID_TABLE: Option<of::IdTable<Self::IdInfo>> = Some(&OF_TABLE);
 
     fn probe<'bound>(
         idev: &'bound i2c::I2cClient<Core<'_>>,
         _id_info: Option<&'bound Self::IdInfo>,
-    ) -> impl PinInit<Self, Error> + 'bound {
+    ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
         let dev = idev.as_ref();
 
         let id = idev.smbus_read_byte_data(REG_DEVICE_ID)?;
@@ -256,17 +977,63 @@ impl i2c::Driver for Sc8541Charger {
         program_safety_limits(idev)?;
         report_telemetry(idev, id)?;
 
-        Ok(Self)
+        let is_master = idev.addr() == MASTER_ADDR;
+        let arm_loop = is_master && module_parameters::enable_cp.value() != 0;
+        let target_ma = module_parameters::target_ibus_ma
+            .value()
+            .clamp(TARGET_IBUS_MIN_MA, TARGET_IBUS_MAX_MA);
+
+        let init = move |slot: *mut Arc<Sc8541Data>| -> Result<(), Error> {
+            let client: ARef<i2c::I2cClient> = idev.into();
+            let data = Arc::pin_init::<Error>(
+                try_pin_init!(Sc8541Data {
+                    idev: client,
+                    work <- new_delayed_work!("Sc8541Data::cp_work"),
+                    control <- new_mutex!(CpControl::new(), "Sc8541Data::control"),
+                }),
+                GFP_KERNEL,
+            )?;
+
+            if arm_loop {
+                workqueue::system_dfl()
+                    .enqueue_delayed(data.clone(), msecs_to_jiffies(CP_POLL_INTERVAL_MS))
+                    .map_err(|_| EIO)?;
+                {
+                    let mut ctrl = data.control.lock();
+                    ctrl.started = true;
+                }
+                dev_info!(
+                    idev.as_ref(),
+                    "SC8541 at 0x{:02x}: 2:1 charge pump loop armed (enable_cp=1, target_ibus_ma={} mA)\n",
+                    idev.addr(),
+                    target_ma,
+                );
+            } else if is_master {
+                dev_info!(
+                    idev.as_ref(),
+                    "SC8541 at 0x{:02x}: 2:1 charge pump disabled (enable_cp=0), probe only\n",
+                    idev.addr(),
+                );
+            }
+
+            // SAFETY: `slot` is valid for writes per the `pin_init_from_closure` contract.
+            unsafe { slot.write(data) };
+            Ok(())
+        };
+
+        // SAFETY: On success the closure writes a fully initialised `Arc<Sc8541Data>` to
+        // `slot`; on error it leaves `slot` uninitialised and drops any temporary state.
+        // Arming the work item inside the initialiser ensures the loop is only started after
+        // `set_drvdata()` has successfully allocated the driver data.
+        unsafe { pin_init::pin_init_from_closure::<Arc<Sc8541Data>, Error>(init) }
     }
 
-    fn shutdown<'bound>(idev: &'bound i2c::I2cClient<Core<'_>>, _this: Pin<&Self>) {
-        // 0x0F &= ~0x10 (charge off) and 0x23 &= ~0x80 (ADC off).
-        quiesce(idev);
+    fn shutdown<'bound>(idev: &'bound i2c::I2cClient<Core<'_>>, this: Pin<&Self::Data<'bound>>) {
+        cp_teardown(idev, this, "shutdown");
     }
 
-    fn unbind<'bound>(idev: &'bound i2c::I2cClient<Core<'_>>, _this: Pin<&Self>) {
-        // 0x0F &= ~0x10 (charge off) and 0x23 &= ~0x80 (ADC off).
-        quiesce(idev);
+    fn unbind<'bound>(idev: &'bound i2c::I2cClient<Core<'_>>, this: Pin<&Self::Data<'bound>>) {
+        cp_teardown(idev, this, "unbind");
     }
 }
 
@@ -276,4 +1043,14 @@ kernel::module_i2c_driver! {
     authors: ["bixi mainline"],
     description: "Southchip SC8541 charge pump driver (Rust)",
     license: "GPL v2",
+    params: {
+        enable_cp: u8 {
+            default: 0,
+            description: "Enable the 2:1 charge pump PPS fast-charge loop on the master pump (0 = probe only, 1 = enable)",
+        },
+        target_ibus_ma: u32 {
+            default: 2500,
+            description: "Target pump input current in mA for the closed loop (clamped to 1500..4500)",
+        },
+    },
 }

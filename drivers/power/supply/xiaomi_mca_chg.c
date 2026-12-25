@@ -144,6 +144,10 @@ struct xiaomi_mca_chg {
 	int pd_prop_delta;		/* ADSP 0x210xx table shift: 0 or -3 */
 	enum xiamca_pd_9v_kind pd_9v_kind;
 	u32 pd_9v_ma;
+	u32 pps_min_mv;
+	u32 pps_max_mv;
+	u32 pps_max_ma;
+	bool buck_held;
 	u32 jeita_ichg_ma;
 	bool logged_once;
 	struct xiaomi_mca_status st;
@@ -160,6 +164,16 @@ static inline u32 xiamca_pd_prop(const struct xiaomi_mca_chg *ctx, u32 base)
 {
 	return (u32)((int)base + ctx->pd_prop_delta);
 }
+
+static DEFINE_MUTEX(xiamca_global_lock);
+static struct xiaomi_mca_chg *xiamca_active;
+
+/* Exported coordination API for the Rust sc8541 charge-pump driver. */
+int xiamca_pps_get_status(u32 *pps_min_mv, u32 *pps_max_mv, u32 *pps_max_ma,
+			  u32 *vbus_uv, int *t_min, int *t_max) __visible;
+int xiamca_pps_select(u32 mv, u32 ma) __visible;
+int xiamca_buck_hold(bool hold) __visible;
+int xiamca_read_cells(u32 *vbat_min_mv, u32 *vbat_max_mv, int *soc_max) __visible;
 
 static bool readonly_probe;
 module_param(readonly_probe, bool, 0444);
@@ -448,6 +462,9 @@ static void xiamca_read_pdos_locked(struct xiaomi_mca_chg *ctx, u32 real_type)
 
 	ctx->pd_9v_kind = XMCA_PD_9V_NONE;
 	ctx->pd_9v_ma = 0;
+	ctx->pps_min_mv = 0;
+	ctx->pps_max_mv = 0;
+	ctx->pps_max_ma = 0;
 
 	ret = xiamca_read_raw(ctx, XMCA_PD_PROP_PDOS, raw, sizeof(raw));
 	if (ret || !xiamca_pdo_is_valid(raw)) {
@@ -493,6 +510,16 @@ static void xiamca_read_pdos_locked(struct xiaomi_mca_chg *ctx, u32 real_type)
 				   max_mv >= XMCA_9V_TARGET_MV) {
 				ctx->pd_9v_kind = XMCA_PD_9V_PPS;
 				ctx->pd_9v_ma = max_ma;
+			}
+			if (min_mv <= 5500 && max_mv >= 9000 &&
+			    max_mv > min_mv && max_ma >= 2000) {
+				u32 pps_power = max_mv * max_ma;
+
+				if (pps_power > ctx->pps_max_mv * ctx->pps_max_ma) {
+					ctx->pps_min_mv = min_mv;
+					ctx->pps_max_mv = max_mv;
+					ctx->pps_max_ma = max_ma;
+				}
 			}
 		}
 	}
@@ -684,6 +711,10 @@ static void xiamca_sync(struct xiaomi_mca_chg *ctx)
 		ctx->pd_9v_kind = XMCA_PD_9V_NONE;
 		ctx->pd_9v_ma = 0;
 		ctx->pd_prop_delta = 0;
+		ctx->pps_min_mv = 0;
+		ctx->pps_max_mv = 0;
+		ctx->pps_max_ma = 0;
+		ctx->buck_held = false;
 	}
 
 	if (cur.online && xiamca_is_pd_type(cur.real_type) &&
@@ -702,6 +733,13 @@ static void xiamca_sync(struct xiaomi_mca_chg *ctx)
 		}
 		goto out_unlock;
 	}
+
+	/*
+	 * While the Rust sc8541 state machine holds the main buck, skip every
+	 * buck control write (0x2019/0x2008/0x2005/0x2003 and 0x2101b/PPS).
+	 */
+	if (ctx->buck_held)
+		goto out_unlock;
 
 	jeita_ma = xiamca_jeita_limit_ma(ctx, &t_min, &t_max);
 	if (ctx->jeita_ichg_ma != jeita_ma) {
@@ -796,6 +834,226 @@ static void xiamca_sync(struct xiaomi_mca_chg *ctx)
 out_unlock:
 	mutex_unlock(&ctx->io_lock);
 }
+
+/*
+ * Acquire xiamca_global_lock and the active instance's io_lock.  Returns the
+ * active instance, or an ERR_PTR(-ENODEV) when no instance is registered or
+ * the ADSP service is not usable.
+ */
+static struct xiaomi_mca_chg *xiamca_lock_active(void)
+{
+	struct xiaomi_mca_chg *ctx;
+
+	mutex_lock(&xiamca_global_lock);
+	ctx = xiamca_active;
+	if (!ctx) {
+		mutex_unlock(&xiamca_global_lock);
+		return ERR_PTR(-ENODEV);
+	}
+
+	mutex_lock(&ctx->io_lock);
+	if (!READ_ONCE(ctx->service_up) || READ_ONCE(ctx->dying)) {
+		mutex_unlock(&ctx->io_lock);
+		mutex_unlock(&xiamca_global_lock);
+		return ERR_PTR(-ENODEV);
+	}
+
+	return ctx;
+}
+
+static void xiamca_unlock_active(struct xiaomi_mca_chg *ctx)
+{
+	mutex_unlock(&ctx->io_lock);
+	mutex_unlock(&xiamca_global_lock);
+}
+
+/*
+ * Report the cached PPS APDO range and cell temperatures for the Rust sc8541
+ * state machine.  Returns -EAGAIN until a PPS APDO is available and VBUS is
+ * online.
+ */
+int xiamca_pps_get_status(u32 *pps_min_mv, u32 *pps_max_mv, u32 *pps_max_ma,
+			  u32 *vbus_uv, int *t_min, int *t_max)
+{
+	struct xiaomi_mca_chg *ctx;
+	u32 online = 0, vbus = 0;
+	int ret;
+
+	if (!pps_min_mv || !pps_max_mv || !pps_max_ma || !vbus_uv || !t_min ||
+	    !t_max)
+		return -EINVAL;
+
+	ctx = xiamca_lock_active();
+	if (IS_ERR(ctx))
+		return PTR_ERR(ctx);
+
+	ret = xiamca_read_u32_locked(ctx, XMCA_PROP_USB_ONLINE, &online);
+	if (!ret)
+		ret = xiamca_read_u32_locked(ctx, XMCA_PROP_VBUS_UV, &vbus);
+	if (ret || !online || vbus < XMCA_VBUS_ONLINE_MIN_UV ||
+	    ctx->pps_max_mv < 9000) {
+		ret = -EAGAIN;
+		goto out;
+	}
+
+	ret = xiamca_read_cell_temp(t_min, t_max);
+	if (ret) {
+		ret = -EAGAIN;
+		goto out;
+	}
+
+	*pps_min_mv = ctx->pps_min_mv;
+	*pps_max_mv = ctx->pps_max_mv;
+	*pps_max_ma = ctx->pps_max_ma;
+	*vbus_uv = vbus;
+	ret = 0;
+
+out:
+	xiamca_unlock_active(ctx);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(xiamca_pps_get_status);
+
+/*
+ * Request a PPS voltage/current pair; the input is clamped to the safe range.
+ */
+int xiamca_pps_select(u32 mv, u32 ma)
+{
+	struct xiaomi_mca_chg *ctx;
+	u32 sel;
+	int ret;
+
+	ctx = xiamca_lock_active();
+	if (IS_ERR(ctx))
+		return PTR_ERR(ctx);
+
+	mv = clamp(mv, 5000u, 10800u);
+	ma = clamp(ma, 1000u, 5000u);
+	if (readonly_probe) {
+		ret = 0;
+		goto out;
+	}
+
+	sel = ((mv / XMCA_PD_PPS_STEP_MV) << 16) |
+	      (ma / XMCA_PD_PPS_STEP_MA);
+	ret = xiamca_write_u32_locked(ctx,
+				      xiamca_pd_prop(ctx, XMCA_PD_PROP_PPS_SELECT),
+				      sel);
+out:
+	xiamca_unlock_active(ctx);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(xiamca_pps_select);
+
+/*
+ * Hold/release the main buck: while held, xiamca_sync() leaves the buck
+ * properties to the Rust sc8541 state machine.
+ */
+int xiamca_buck_hold(bool hold)
+{
+	struct xiaomi_mca_chg *ctx;
+	int ret, ret2;
+
+	ctx = xiamca_lock_active();
+	if (IS_ERR(ctx))
+		return PTR_ERR(ctx);
+
+	if (hold) {
+		ret = xiamca_write_u8_locked(ctx, XMCA_PROP_INPUT_SUSPEND, 1);
+		if (!ret)
+			ret = xiamca_write_u32_locked(ctx, XMCA_PROP_ICL, 0);
+		if (!ret)
+			ctx->buck_held = true;
+		goto out;
+	}
+
+	ctx->buck_held = false;
+	ret = xiamca_write_u32_locked(ctx,
+				      xiamca_pd_prop(ctx, XMCA_PD_PROP_FIXED_VOLT),
+				      XMCA_PD_5V_MV);
+	if (ret)
+		dev_warn(ctx->dev, "failed to request 5V fixed PD PDO: %d\n",
+			 ret);
+	ret2 = xiamca_write_u8_locked(ctx, XMCA_PROP_INPUT_SUSPEND, 0);
+	if (ret2 && !ret)
+		ret = ret2;
+	queue_work(system_long_wq, &ctx->event_work);
+out:
+	xiamca_unlock_active(ctx);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(xiamca_buck_hold);
+
+/*
+ * Read both fuel-gauge cell voltages (mV) and the highest state of charge (%)
+ * for the Rust sc8541 state machine.
+ */
+int xiamca_read_cells(u32 *vbat_min_mv, u32 *vbat_max_mv, int *soc_max)
+{
+	static const char * const names[] = {
+		"bq27z561-0",
+		"bq27z561-1",
+	};
+	struct xiaomi_mca_chg *ctx;
+	u32 vmin = U32_MAX, vmax = 0;
+	int soc_max_val = 0;
+	bool got = false;
+	unsigned int i;
+	int ret = 0;
+
+	if (!vbat_min_mv || !vbat_max_mv || !soc_max)
+		return -EINVAL;
+
+	ctx = xiamca_lock_active();
+	if (IS_ERR(ctx))
+		return PTR_ERR(ctx);
+
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		struct power_supply *psy;
+		union power_supply_propval vval = {}, cval = {};
+		u32 mv;
+
+		psy = power_supply_get_by_name(names[i]);
+		if (!psy)
+			continue;
+
+		ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_VOLTAGE_NOW,
+						&vval);
+		if (!ret)
+			ret = power_supply_get_property(psy,
+							POWER_SUPPLY_PROP_CAPACITY,
+							&cval);
+		power_supply_put(psy);
+		if (ret || vval.intval <= 0)
+			continue;
+
+		mv = (u32)vval.intval / 1000;
+		if (!got) {
+			vmin = mv;
+			vmax = mv;
+			soc_max_val = cval.intval;
+			got = true;
+		} else {
+			vmin = min(vmin, mv);
+			vmax = max(vmax, mv);
+			soc_max_val = max(soc_max_val, cval.intval);
+		}
+	}
+
+	if (!got) {
+		ret = -ENODEV;
+		goto out;
+	}
+
+	*vbat_min_mv = vmin;
+	*vbat_max_mv = vmax;
+	*soc_max = soc_max_val;
+	ret = 0;
+out:
+	xiamca_unlock_active(ctx);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(xiamca_read_cells);
 
 static void xiamca_poll_work(struct work_struct *work)
 {
@@ -899,6 +1157,11 @@ static int xiamca_psy_notifier_cb(struct notifier_block *nb,
 
 static void xiamca_stop(struct xiaomi_mca_chg *ctx, bool remove)
 {
+	mutex_lock(&xiamca_global_lock);
+	if (xiamca_active == ctx)
+		xiamca_active = NULL;
+	mutex_unlock(&xiamca_global_lock);
+
 	if (remove)
 		power_supply_unreg_notifier(&ctx->psy_nb);
 
@@ -978,6 +1241,10 @@ static int xiamca_probe(struct auxiliary_device *auxdev,
 	dev_info(dev,
 		 "xiaomi MCA charger probed (readonly=%d max_icl=%u mA max_ichg=%u mA enable_9v_pd=%d)\n",
 		 readonly_probe, max_icl_ma, max_ichg_ma, enable_9v_pd);
+
+	mutex_lock(&xiamca_global_lock);
+	xiamca_active = ctx;
+	mutex_unlock(&xiamca_global_lock);
 	return 0;
 }
 
