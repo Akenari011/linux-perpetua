@@ -70,6 +70,12 @@ const REG_IBUS_ADC_L: u8 = 0x26;
 /// VBUS ADC result, high then low byte.
 const REG_VBUS_ADC_H: u8 = 0x27;
 const REG_VBUS_ADC_L: u8 = 0x28;
+/// VAC1 ADC result, high then low byte.
+const REG_VAC1_ADC_H: u8 = 0x29;
+const REG_VAC1_ADC_L: u8 = 0x2A;
+/// VAC2 ADC result, high then low byte.
+const REG_VAC2_ADC_H: u8 = 0x2B;
+const REG_VAC2_ADC_L: u8 = 0x2C;
 /// VOUT ADC result, high then low byte.
 const REG_VOUT_ADC_H: u8 = 0x2D;
 const REG_VOUT_ADC_L: u8 = 0x2E;
@@ -79,6 +85,12 @@ const REG_VBAT_ADC_L: u8 = 0x30;
 /// IBAT ADC result, high then low byte.
 const REG_IBAT_ADC_H: u8 = 0x31;
 const REG_IBAT_ADC_L: u8 = 0x32;
+/// TSBUS ADC result, high then low byte.
+const REG_TSBUS_ADC_H: u8 = 0x33;
+const REG_TSBUS_ADC_L: u8 = 0x34;
+/// TSBAT ADC result, high then low byte.
+const REG_TSBAT_ADC_H: u8 = 0x35;
+const REG_TSBAT_ADC_L: u8 = 0x36;
 /// TDIE ADC result, high then low byte.
 const REG_TDIE_ADC_H: u8 = 0x37;
 const REG_TDIE_ADC_L: u8 = 0x38;
@@ -133,6 +145,12 @@ const CP_VBUS_TUNE_STEP_MV: u32 = 40;
 const CP_VBUS_TUNE_FLOOR_MV: u32 = 6800;
 const CP_VBUS_TUNE_ATTEMPTS: u32 = 10;
 const CP_VBUS_TUNE_SETTLE_MS: i64 = 200;
+/// Vendor `mca_quick_charge_open_path` retry parameters.
+const CP_OPEN_PATH_ATTEMPTS: u32 = 10;
+const CP_OPEN_PATH_BUSUCP_RETRY_START: u32 = 5;
+const CP_OPEN_PATH_ENABLE_WAIT_MS: i64 = 300;
+const CP_OPEN_PATH_RETRY_STEP_MV: u32 = 40;
+const CP_OPEN_PATH_RETRY_SETTLE_MS: i64 = 200;
 /// Target VBUS window above twice the pump VBAT reading.
 const CP_VBUS_WINDOW_LOW_MV: u32 = 120;
 const CP_VBUS_WINDOW_HIGH_MV: u32 = 280;
@@ -397,15 +415,35 @@ fn dump_cp_diagnostics<Ctx: DeviceContext>(dev: &i2c::I2cClient<Ctx>, v_req_mv: 
     }
     let r1d = dev.smbus_read_byte_data(REG_FAULT_1D).unwrap_or(0xff);
     let r1e = dev.smbus_read_byte_data(REG_FAULT_1E).unwrap_or(0xff);
+    let r20 = dev.smbus_read_byte_data(REG_20).unwrap_or(0xff);
+    let r22 = dev.smbus_read_byte_data(REG_DEVICE_ID).unwrap_or(0xff);
     let r23 = dev.smbus_read_byte_data(REG_ADC_CTRL).unwrap_or(0xff);
     let r24 = dev.smbus_read_byte_data(REG_24).unwrap_or(0xff);
     let r41 = dev.smbus_read_byte_data(REG_41).unwrap_or(0xff);
+    let vac1_mv = read_adc(dev, REG_VAC1_ADC_H, REG_VAC1_ADC_L)
+        .map(|raw| u32::from(raw) * 5)
+        .unwrap_or(0);
+    let vac2_mv = read_adc(dev, REG_VAC2_ADC_H, REG_VAC2_ADC_L)
+        .map(|raw| u32::from(raw) * 5)
+        .unwrap_or(0);
+    let tsbus_raw = read_adc(dev, REG_TSBUS_ADC_H, REG_TSBUS_ADC_L).unwrap_or(0);
+    let tsbat_raw = read_adc(dev, REG_TSBAT_ADC_H, REG_TSBAT_ADC_L).unwrap_or(0);
     dev_warn!(
         dev.as_ref(),
-        "SC8541: regs 00..12: {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} | 1d={:02x} 1e={:02x} 23={:02x} 24={:02x} 41={:02x}\n",
+        "SC8541: regs 00..12: {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} | 1d={:02x} 1e={:02x} 20={:02x} 22={:02x} 23={:02x} 24={:02x} 41={:02x}\n",
         low[0], low[1], low[2], low[3], low[4], low[5], low[6], low[7], low[8], low[9],
         low[10], low[11], low[12], low[13], low[14], low[15], low[16], low[17], low[18],
-        r1d, r1e, r23, r24, r41,
+        r1d, r1e, r20, r22, r23, r24, r41,
+    );
+    dev_warn!(
+        dev.as_ref(),
+        "SC8541: extra ADCs: VAC1={} mV, VAC2={} mV, TSBUS=0x{:04x} ({}), TSBAT=0x{:04x} ({})\n",
+        vac1_mv,
+        vac2_mv,
+        tsbus_raw,
+        tsbus_raw,
+        tsbat_raw,
+        tsbat_raw,
     );
 }
 
@@ -958,39 +996,140 @@ fn start_cp<Ctx: DeviceContext>(
         }
     }
 
-    // 7. Enable the 2:1 charge path and verify bit 4 readback.
-    if let Err(err) = set_bits(dev, REG_CHARGE_CTRL, CHARGE_ENABLE) {
-        dev_warn!(
-            dev.as_ref(),
-            "SC8541: failed to enable charge path: {:?}\n",
-            err
-        );
-        stop_cp(dev, ctrl, "charge enable failed");
-        return Err("charge enable failed");
-    }
-    delay::fsleep(Delta::from_millis(20));
-    let value = match dev.smbus_read_byte_data(REG_CHARGE_CTRL) {
-        Ok(value) => value,
-        Err(err) => {
+    // 7. Replicate vendor `mca_quick_charge_open_path`: try up to 10 rounds
+    //    of setting CHARGE_ENABLE, waiting 300 ms, and reading back 0x0F and
+    //    0x17.  Keep BUSUCP disabled (0x05=0x80) for the first 5 rounds, then
+    //    restore BUSUCP enabled (0x05=0x00, matching the stock active dump)
+    //    for the remaining 5 rounds.  On each failure, step PPS up by 40 mV.
+    let mut enabled = false;
+    let mut enabled_r0f = 0u8;
+    let mut enabled_r17 = 0u8;
+    let mut enabled_attempt = 0u32;
+
+    for attempt in 0..CP_OPEN_PATH_ATTEMPTS {
+        if attempt == CP_OPEN_PATH_BUSUCP_RETRY_START {
+            if let Err(err) = clear_bits(dev, REG_05, BUSUCP_DISABLE) {
+                dev_warn!(
+                    dev.as_ref(),
+                    "SC8541: failed to restore BUSUCP for retry {}/{}: {:?}\n",
+                    attempt + 1,
+                    CP_OPEN_PATH_ATTEMPTS,
+                    err
+                );
+                stop_cp(dev, ctrl, "BUSUCP restore failed during retry");
+                return Err("BUSUCP restore failed during retry");
+            }
+            ctrl.busucp_enabled = true;
+            dev_info!(
+                dev.as_ref(),
+                "SC8541: open_path retry {}/{}: restoring BUSUCP (0x05=0x00)\n",
+                attempt + 1,
+                CP_OPEN_PATH_ATTEMPTS
+            );
+        }
+
+        if let Err(err) = set_bits(dev, REG_CHARGE_CTRL, CHARGE_ENABLE) {
             dev_warn!(
                 dev.as_ref(),
-                "SC8541: charge enable readback failed: {:?}\n",
+                "SC8541: failed to enable charge path (attempt {}/{}): {:?}\n",
+                attempt + 1,
+                CP_OPEN_PATH_ATTEMPTS,
                 err
             );
-            stop_cp(dev, ctrl, "charge enable readback failed");
-            return Err("charge enable readback failed");
+            stop_cp(dev, ctrl, "charge enable failed");
+            return Err("charge enable failed");
         }
-    };
-    if value & CHARGE_ENABLE == 0 {
+        delay::fsleep(Delta::from_millis(CP_OPEN_PATH_ENABLE_WAIT_MS));
+
+        let r0f = match dev.smbus_read_byte_data(REG_CHARGE_CTRL) {
+            Ok(value) => value,
+            Err(err) => {
+                dev_warn!(
+                    dev.as_ref(),
+                    "SC8541: charge enable readback failed (attempt {}/{}): {:?}\n",
+                    attempt + 1,
+                    CP_OPEN_PATH_ATTEMPTS,
+                    err
+                );
+                stop_cp(dev, ctrl, "charge enable readback failed");
+                return Err("charge enable readback failed");
+            }
+        };
+        let r17 = match dev.smbus_read_byte_data(REG_FAULT_17) {
+            Ok(value) => value,
+            Err(err) => {
+                dev_warn!(
+                    dev.as_ref(),
+                    "SC8541: 0x17 readback failed (attempt {}/{}): {:?}\n",
+                    attempt + 1,
+                    CP_OPEN_PATH_ATTEMPTS,
+                    err
+                );
+                stop_cp(dev, ctrl, "0x17 readback failed");
+                return Err("0x17 readback failed");
+            }
+        };
+
+        if let Ok(fresh) = read_telemetry(dev) {
+            telemetry = fresh;
+        }
+
+        if r0f & CHARGE_ENABLE != 0 {
+            enabled = true;
+            enabled_r0f = r0f;
+            enabled_r17 = r17;
+            enabled_attempt = attempt + 1;
+            break;
+        }
+
+        dev_info!(
+            dev.as_ref(),
+            "SC8541: open_path retry {}/{}: PPS {} mV, VBUS={} mV, VBAT={} mV, 0x0f=0x{:02x}, 0x17=0x{:02x}, busucp={}\n",
+            attempt + 1,
+            CP_OPEN_PATH_ATTEMPTS,
+            v_req,
+            telemetry.vbus_mv,
+            telemetry.vbat_mv,
+            r0f,
+            r17,
+            ctrl.busucp_enabled,
+        );
+
+        if attempt + 1 < CP_OPEN_PATH_ATTEMPTS {
+            v_req = round_down_pps_step(
+                v_req
+                    .saturating_add(CP_OPEN_PATH_RETRY_STEP_MV)
+                    .clamp(CP_VBUS_TUNE_FLOOR_MV, hi),
+            );
+            if let Err(err) = pps_select(v_req, ma) {
+                dev_warn!(
+                    dev.as_ref(),
+                    "SC8541: PPS select during open_path retry ({} mV / {} mA) failed: {:?}\n",
+                    v_req,
+                    ma,
+                    err
+                );
+                stop_cp(dev, ctrl, "PPS select during open_path retry failed");
+                return Err("PPS select during open_path retry failed");
+            }
+            delay::fsleep(Delta::from_millis(CP_OPEN_PATH_RETRY_SETTLE_MS));
+        }
+    }
+
+    if !enabled {
         dev_warn!(
             dev.as_ref(),
-            "SC8541: charge enable readback mismatch: 0x0F=0x{:02x}\n",
-            value
+            "SC8541: charge enable readback mismatch after {} attempts\n",
+            CP_OPEN_PATH_ATTEMPTS
         );
         dump_cp_diagnostics(dev, v_req, ma);
         stop_cp(dev, ctrl, "charge enable readback mismatch");
         return Err("charge enable readback mismatch");
     }
+
+    let vout_mv = read_adc(dev, REG_VOUT_ADC_H, REG_VOUT_ADC_L)
+        .map(|raw| u32::from(raw) * 125 / 100)
+        .unwrap_or(0);
 
     let target_ma = module_parameters::target_ibus_ma
         .value()
@@ -1004,7 +1143,12 @@ fn start_cp<Ctx: DeviceContext>(
 
     dev_info!(
         dev.as_ref(),
-        "SC8541: 2:1 charge pump started: PPS {} mV / {} mA (range {}..{} mV, max {} mA), VBUS={} mV (ADSP {} uV), IBUS={} mA, VBAT(adc)={} mV, IBAT={} mA, TDIE={} C, cells {}..{} mV, SOC={}%, cell temp {}..{} (0.1C), target IBUS={} mA\n",
+        "SC8541: 2:1 charge pump started (attempt {}/{}): 0x0f=0x{:02x} 0x17=0x{:02x} busucp={}, PPS {} mV / {} mA (range {}..{} mV, max {} mA), VBUS={} mV (ADSP {} uV), IBUS={} mA, VBAT(adc)={} mV, VOUT={} mV, IBAT={} mA, TDIE={} C, cells {}..{} mV, SOC={}%, cell temp {}..{} (0.1C), target IBUS={} mA\n",
+        enabled_attempt,
+        CP_OPEN_PATH_ATTEMPTS,
+        enabled_r0f,
+        enabled_r17,
+        ctrl.busucp_enabled,
         v_req,
         ma,
         adm.pps.min_mv,
@@ -1014,6 +1158,7 @@ fn start_cp<Ctx: DeviceContext>(
         adm.pps.vbus_uv,
         telemetry.ibus_ma,
         telemetry.vbat_mv,
+        vout_mv,
         telemetry.ibat_ma,
         telemetry.tdie_c,
         adm.cells.vbat_min_mv,

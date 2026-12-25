@@ -30,7 +30,7 @@
 #define XMCA_REQ_SIZE			276
 #define XMCA_RESP_SIZE			280
 #define XMCA_XFER_TIMEOUT		(2 * HZ)
-#define XMCA_POLL_INTERVAL		(3 * HZ)
+#define XMCA_POLL_INTERVAL		(2 * HZ)
 
 /* PMIH010x main-buck property IDs on owner 0x800a */
 #define XMCA_PROP_CHG_STATUS		0x2001
@@ -432,9 +432,9 @@ static u32 xiamca_jeita_limit_ma(struct xiaomi_mca_chg *ctx, int *t_min,
 
 /*
  * Read the 0x21014 PDO list (7 x 3 x __le32 = 84 bytes), the adapter SVID
- * (0x21012) and the PPS capabilities (0x21017/0x21016); remember a 9V Fixed
- * PDO, or a 9V-capable PPS APDO when no fixed option exists.  Only PDOs
- * with max_mv > 0 && max_ma > 0 are logged.
+ * (0x21012) and the PPS capabilities (0x21017/0x21016); prefer a 9V-capable
+ * PPS APDO, falling back to a 9V Fixed PDO when no PPS option exists.  Only
+ * PDOs with max_mv > 0 && max_ma > 0 are logged.
  *
  * Older modem_a ADSP firmware shifts the whole 0x210xx PD table down by 3
  * (PDO list at 0x21011 instead of 0x21014); probe that table once when the
@@ -499,16 +499,18 @@ static void xiamca_read_pdos_locked(struct xiaomi_mca_chg *ctx, u32 real_type)
 			dev_info(ctx->dev, "PDO[%u]: %u..%u mV, %u mA\n",
 				 i, min_mv, max_mv, max_ma);
 
-			if (min_mv == XMCA_9V_TARGET_MV &&
-			    max_mv == XMCA_9V_TARGET_MV) {
-				if (ctx->pd_9v_kind != XMCA_PD_9V_FIXED) {
-					ctx->pd_9v_kind = XMCA_PD_9V_FIXED;
+			if (min_mv < max_mv &&
+			    min_mv <= XMCA_9V_TARGET_MV &&
+			    max_mv >= XMCA_9V_TARGET_MV) {
+				if (ctx->pd_9v_kind != XMCA_PD_9V_PPS ||
+				    max_ma > ctx->pd_9v_ma) {
+					ctx->pd_9v_kind = XMCA_PD_9V_PPS;
 					ctx->pd_9v_ma = max_ma;
 				}
 			} else if (ctx->pd_9v_kind == XMCA_PD_9V_NONE &&
-				   min_mv <= XMCA_9V_TARGET_MV &&
-				   max_mv >= XMCA_9V_TARGET_MV) {
-				ctx->pd_9v_kind = XMCA_PD_9V_PPS;
+				   min_mv == XMCA_9V_TARGET_MV &&
+				   max_mv == XMCA_9V_TARGET_MV) {
+				ctx->pd_9v_kind = XMCA_PD_9V_FIXED;
 				ctx->pd_9v_ma = max_ma;
 			}
 			if (min_mv <= 5500 && max_mv >= 9000 &&
@@ -830,8 +832,7 @@ static void xiamca_sync(struct xiaomi_mca_chg *ctx)
 					 XMCA_9V_TARGET_MV, pps_ma);
 		}
 	} else if (enable_9v_pd && xiamca_is_pd_type(cur.real_type) &&
-		   !test_fixed_9v && ctx->pd_9v_kind == XMCA_PD_9V_PPS &&
-		   ctx->pd_9v_tried) {
+		   !test_fixed_9v && ctx->pd_9v_kind == XMCA_PD_9V_PPS) {
 		u32 pps_ma = min_t(u32, ctx->pd_9v_ma, XMCA_PD_PPS_MAX_MA);
 		u32 sel = ((XMCA_9V_TARGET_MV / XMCA_PD_PPS_STEP_MV) << 16) |
 			  (pps_ma / XMCA_PD_PPS_STEP_MA);
@@ -983,6 +984,7 @@ int xiamca_buck_hold(bool hold)
 	}
 
 	ctx->buck_held = false;
+	ctx->pd_9v_tried = false;
 	ret = xiamca_write_u32_locked(ctx,
 				      xiamca_pd_prop(ctx, XMCA_PD_PROP_FIXED_VOLT),
 				      XMCA_PD_5V_MV);
