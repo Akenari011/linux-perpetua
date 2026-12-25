@@ -335,9 +335,15 @@ fn is_forbidden_write(reg: u16, data: &[u8]) -> bool {
     }
 }
 
-/// SC96281 register write: 16-bit big-endian address followed by raw data bytes.
+/// SC96281 register write using 4-byte aligned 32-bit word access (hardware
+/// requires `addr & ~3` and 4-byte length; sub-word writes do read-modify-write).
 fn write_reg<Ctx: DeviceContext>(dev: &i2c::I2cClient<Ctx>, reg: u16, data: &[u8]) -> Result {
-    if is_forbidden_write(reg, data) {
+    let aligned = reg & !3;
+    let off = usize::from(reg & 3);
+    if data.is_empty() || off + data.len() > 4 {
+        return Err(EINVAL);
+    }
+    if is_forbidden_write(reg, data) || (aligned != reg && is_forbidden_write(aligned, data)) {
         dev_err!(
             dev.as_ref(),
             "SC96281: refusing write to protected MTP/firmware register 0x{:04x} (len {})\n",
@@ -346,18 +352,34 @@ fn write_reg<Ctx: DeviceContext>(dev: &i2c::I2cClient<Ctx>, reg: u16, data: &[u8
         );
         return Err(EPERM);
     }
-    let mut buf = [0u8; 8];
-    if data.len() > buf.len() - 2 {
-        return Err(EINVAL);
+    let mut word = [0u8; 4];
+    if off == 0 && data.len() == 4 {
+        word.copy_from_slice(data);
+    } else {
+        i2c_read_reg(dev, dev.addr(), aligned, &mut word)?;
+        word[off..off + data.len()].copy_from_slice(data);
+        if is_forbidden_write(aligned, &word) {
+            return Err(EPERM);
+        }
     }
-    buf[0] = (reg >> 8) as u8;
-    buf[1] = (reg & 0xff) as u8;
-    buf[2..2 + data.len()].copy_from_slice(data);
-    i2c_write(dev, dev.addr(), &buf[..2 + data.len()])
+    let mut buf = [0u8; 6];
+    buf[0] = (aligned >> 8) as u8;
+    buf[1] = (aligned & 0xff) as u8;
+    buf[2..6].copy_from_slice(&word);
+    i2c_write(dev, dev.addr(), &buf)
 }
 
+/// SC96281 register read using 4-byte aligned 32-bit word access.
 fn read_reg<Ctx: DeviceContext>(dev: &i2c::I2cClient<Ctx>, reg: u16, buf: &mut [u8]) -> Result {
-    i2c_read_reg(dev, dev.addr(), reg, buf)
+    let aligned = reg & !3;
+    let off = usize::from(reg & 3);
+    if buf.is_empty() || off + buf.len() > 4 {
+        return Err(EINVAL);
+    }
+    let mut word = [0u8; 4];
+    i2c_read_reg(dev, dev.addr(), aligned, &mut word)?;
+    buf.copy_from_slice(&word[off..off + buf.len()]);
+    Ok(())
 }
 
 fn read_u32<Ctx: DeviceContext>(dev: &i2c::I2cClient<Ctx>, reg: u16) -> Result<u32> {
