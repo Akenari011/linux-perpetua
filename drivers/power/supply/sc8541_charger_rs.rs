@@ -32,8 +32,6 @@ use kernel::{
 const REG_DEVICE_ID: u8 = 0x22;
 /// Expected device identification value.
 const SC8541_DEVICE_ID: u8 = 0x41;
-/// I2C address of the master charge pump (the slave sits at `0x6c`).
-const MASTER_ADDR: u16 = 0x6a;
 
 /// Register addresses used by the driver.
 ///
@@ -1313,7 +1311,7 @@ kernel::module_i2c_driver! {
             description: "Target pump input current in mA for the closed loop (clamped to 1500..4500)",
         },
         cp_addr: u16 {
-            default: MASTER_ADDR,
+            default: 0x6a,
             description: "I2C address of the pump to drive (default 0x6a, slave is 0x6c)",
         },
     },
