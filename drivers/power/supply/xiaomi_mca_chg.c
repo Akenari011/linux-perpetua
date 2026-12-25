@@ -1129,7 +1129,7 @@ EXPORT_SYMBOL_GPL(xiaomi_mca_set_rev_boost_mv);
 int xiaomi_mca_set_rev_boost_enable(bool enable)
 {
 	struct xiaomi_mca_chg *ctx;
-	u32 val = enable ? 0x20101u : 0x20000u;
+	u32 val = enable ? 0x20001u : 0x20000u;
 	int ret;
 
 	ctx = xiamca_lock_active();

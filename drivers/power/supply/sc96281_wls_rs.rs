@@ -509,10 +509,19 @@ fn enable_hw<Ctx: DeviceContext>(dev: &i2c::I2cClient<Ctx>) -> Result<(), &'stat
         mv += BOOST_STEP_MV;
     }
 
+    delay::fsleep(Delta::from_millis(SELF_CHECK_DELAY_MS));
     let mut ok = false;
     for attempt in 1..=SELF_CHECK_ATTEMPTS {
-        write_u8(dev, WLS_REG_SELF_CHECK, SELF_CHECK_VALUE)
-            .map_err(|_| "i2c self-check write failed")?;
+        if let Err(err) = write_u8(dev, WLS_REG_SELF_CHECK, SELF_CHECK_VALUE) {
+            dev_warn!(
+                dev.as_ref(),
+                "SC96281: i2c self-check write attempt {} failed: {:?}\n",
+                attempt,
+                err,
+            );
+            delay::fsleep(Delta::from_millis(SELF_CHECK_DELAY_MS));
+            continue;
+        }
         delay::fsleep(Delta::from_millis(SELF_CHECK_DELAY_MS));
         match read_u8(dev, WLS_REG_SELF_CHECK) {
             Ok(v) if v == SELF_CHECK_VALUE => {
