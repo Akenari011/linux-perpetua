@@ -4,7 +4,9 @@
  *
  * Uses the Xiaomi ADSP fixed-size property protocol on PMIC_GLINK_OWNER_BATTMGR
  * (0x800a) to drive only the PMIH010x main buck charger. It never touches the
- * sc8541 charge pump, wireless/OTG paths, or hardware VTERM/ITERM/VINDPM limits.
+ * sc8541 charge pump or hardware VTERM/ITERM/VINDPM limits. The reverse
+ * wireless boost helpers below only program the ADSP reverse-boost properties
+ * when explicitly called by the SC96281 TX driver.
  */
 #include <linux/auxiliary_bus.h>
 #include <linux/completion.h>
@@ -39,6 +41,8 @@
 #define XMCA_PROP_INPUT_SUSPEND	0x2019
 #define XMCA_PROP_CHG_EN		0x2003
 #define XMCA_PROP_VTERM			0x2007
+#define XMCA_PROP_REV_BOOST_EN		0x200f
+#define XMCA_PROP_REV_BOOST_MV		0x2010
 #define XMCA_PROP_VBUS_UV		0x20002
 #define XMCA_PROP_IBUS_UA		0x20004
 #define XMCA_PROP_USB_ONLINE		0x20001
@@ -174,6 +178,10 @@ int xiamca_pps_get_status(u32 *pps_min_mv, u32 *pps_max_mv, u32 *pps_max_ma,
 int xiamca_pps_select(u32 mv, u32 ma) __visible;
 int xiamca_buck_hold(bool hold) __visible;
 int xiamca_read_cells(u32 *vbat_min_mv, u32 *vbat_max_mv, int *soc_max) __visible;
+int xiaomi_mca_set_rev_boost_mv(u32 mv) __visible;
+int xiaomi_mca_set_rev_boost_enable(bool enable) __visible;
+int xiaomi_mca_read_cell_temp(int *t_min, int *t_max) __visible;
+bool xiaomi_mca_is_usb_online(void) __visible;
 
 static bool readonly_probe;
 module_param(readonly_probe, bool, 0444);
@@ -1083,6 +1091,103 @@ out:
 	return ret;
 }
 EXPORT_SYMBOL_GPL(xiamca_read_cells);
+
+/*
+ * Reverse wireless charging boost coordination for the Rust SC96281 TX
+ * driver.  These helpers only program the main PMIC reverse-boost properties
+ * (the same ADSP GLINK channel the vendor revchg driver uses); they never
+ * alter the existing VTERM/ITERM/VINDPM or 9V PPS fast-charge logic.
+ */
+int xiaomi_mca_set_rev_boost_mv(u32 mv)
+{
+	struct xiaomi_mca_chg *ctx;
+	int ret;
+
+	mv = clamp(mv, 5000u, 9000u);
+	ctx = xiamca_lock_active();
+	if (IS_ERR(ctx))
+		return PTR_ERR(ctx);
+
+	if (readonly_probe) {
+		ret = 0;
+		goto out;
+	}
+
+	ret = xiamca_write_u32_locked(ctx, XMCA_PROP_REV_BOOST_MV, mv);
+	if (ret)
+		dev_warn(ctx->dev, "failed to set reverse boost %u mV: %d\n",
+			 mv, ret);
+	else
+		dev_info(ctx->dev, "reverse boost voltage set to %u mV\n", mv);
+
+out:
+	xiamca_unlock_active(ctx);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(xiaomi_mca_set_rev_boost_mv);
+
+int xiaomi_mca_set_rev_boost_enable(bool enable)
+{
+	struct xiaomi_mca_chg *ctx;
+	u32 val = enable ? 0x20101u : 0x20000u;
+	int ret;
+
+	ctx = xiamca_lock_active();
+	if (IS_ERR(ctx))
+		return PTR_ERR(ctx);
+
+	if (readonly_probe) {
+		ret = 0;
+		goto out;
+	}
+
+	ret = xiamca_write_u32_locked(ctx, XMCA_PROP_REV_BOOST_EN, val);
+	if (ret)
+		dev_warn(ctx->dev, "failed to %s reverse boost: %d\n",
+			 enable ? "enable" : "disable", ret);
+	else
+		dev_info(ctx->dev, "reverse boost %s\n",
+			 enable ? "enabled" : "disabled");
+
+out:
+	xiamca_unlock_active(ctx);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(xiaomi_mca_set_rev_boost_enable);
+
+/* Read both fuel-gauge cell temperatures (0.1 C) for the SC96281 TX driver. */
+int xiaomi_mca_read_cell_temp(int *t_min, int *t_max)
+{
+	if (!t_min || !t_max)
+		return -EINVAL;
+
+	return xiamca_read_cell_temp(t_min, t_max);
+}
+EXPORT_SYMBOL_GPL(xiaomi_mca_read_cell_temp);
+
+/* Read-only check used by the SC96281 TX driver to exit on wired charging. */
+bool xiaomi_mca_is_usb_online(void)
+{
+	struct xiaomi_mca_chg *ctx;
+	u32 online = 0, vbus = 0;
+	bool ret_online = false;
+
+	ctx = xiamca_lock_active();
+	if (IS_ERR(ctx))
+		return false;
+
+	if (!xiamca_read_u32_locked(ctx, XMCA_PROP_USB_ONLINE, &online) &&
+	    online) {
+		if (xiamca_read_u32_locked(ctx, XMCA_PROP_VBUS_UV, &vbus))
+			ret_online = true;
+		else
+			ret_online = vbus >= XMCA_VBUS_ONLINE_MIN_UV;
+	}
+
+	xiamca_unlock_active(ctx);
+	return ret_online;
+}
+EXPORT_SYMBOL_GPL(xiaomi_mca_is_usb_online);
 
 static void xiamca_poll_work(struct work_struct *work)
 {

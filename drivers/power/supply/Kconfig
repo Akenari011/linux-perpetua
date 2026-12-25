@@ -279,6 +279,16 @@ config CHARGER_SC7601_RS
 	  It configures the charging current limit, low-power mode, pre-charge
 	  and VFC thresholds, and battery OVP threshold.
 
+config CHARGER_SC96281_RS
+	tristate "Southchip SC96281 reverse wireless charger (TX) driver (Rust)"
+	depends on I2C && RUST
+	help
+	  Say Y or M here to enable the Rust driver for the Southchip SC96281
+	  wireless charger in reverse (TX) mode.  It drives the Qi transmitter
+	  state machine and coordinates the PMIC reverse boost and the SC8541
+	  OVP gate through the Xiaomi MCA charger driver.  MTP/firmware
+	  programming registers are permanently blocked.
+
 config BATTERY_OLPC
 	tristate "One Laptop Per Child battery"
 	depends on OLPC_EC
