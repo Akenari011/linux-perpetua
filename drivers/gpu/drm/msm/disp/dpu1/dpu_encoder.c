@@ -1428,9 +1428,6 @@ static void _dpu_encoder_virt_enable_helper(struct drm_encoder *drm_enc)
 		dpu_enc->cur_master->hw_mdptop->ops.intf_audio_select(
 			dpu_enc->cur_master->hw_mdptop);
 
-	if (dpu_enc->disp_info.is_cmd_mode)
-		_dpu_encoder_update_vsync_source(dpu_enc, &dpu_enc->disp_info);
-
 	if (dpu_enc->disp_info.intf_type == INTF_DSI &&
 			!WARN_ON(dpu_enc->num_phys_encs == 0)) {
 		unsigned bpc = dpu_enc->connector->display_info.bpc;
@@ -1454,6 +1451,10 @@ void dpu_encoder_virt_runtime_resume(struct drm_encoder *drm_enc)
 
 	if (!dpu_enc->enabled)
 		goto out;
+
+	/* Select the TE source before restore() enables tearcheck. */
+	if (dpu_enc->disp_info.is_cmd_mode && dpu_enc->cur_master)
+		_dpu_encoder_update_vsync_source(dpu_enc, &dpu_enc->disp_info);
 
 	if (dpu_enc->cur_slave && dpu_enc->cur_slave->ops.restore)
 		dpu_enc->cur_slave->ops.restore(dpu_enc->cur_slave);
@@ -1490,6 +1491,10 @@ static void dpu_encoder_virt_atomic_enable(struct drm_encoder *drm_enc,
 
 	trace_dpu_enc_enable(DRMID(drm_enc), cur_mode->hdisplay,
 			     cur_mode->vdisplay);
+
+	/* Select the TE source before enable() enables tearcheck. */
+	if (dpu_enc->disp_info.is_cmd_mode && dpu_enc->cur_master)
+		_dpu_encoder_update_vsync_source(dpu_enc, &dpu_enc->disp_info);
 
 	/* always enable slave encoder before master */
 	if (dpu_enc->cur_slave && dpu_enc->cur_slave->ops.enable)

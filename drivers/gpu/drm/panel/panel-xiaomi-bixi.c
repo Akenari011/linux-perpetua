@@ -91,6 +91,8 @@ struct bixi_panel {
 	/* K66 DCS 0x0a readback: try budget and sticky failure fuse. */
 	u8 dcs_read_tries;
 	bool dcs_read_fused;
+	/* True once the first post-ABL cold power-off/on cycle has run. */
+	bool boot_power_cycled;
 };
 
 static inline struct bixi_panel *to_bixi_panel(struct drm_panel *panel)
@@ -548,6 +550,48 @@ static void bixi_panel_power_off(struct bixi_panel *ctx)
 	msleep(50);
 }
 
+/*
+ * ABL can leave panel supplies powered after the splash: vreg_panel_vddd and
+ * vreg_panel_sec_vddio are marked regulator-boot-on, while RPMh LDOs report
+ * cached vreg->enabled == -EINVAL until first enabled. Take a balanced
+ * consumer reference on each rail and run bixi_panel_power_off() once before
+ * the first power-on so the DDIC always cold-starts instead of receiving only
+ * a reset pulse while rails stay up.
+ */
+static void bixi_panel_cold_cycle_once(struct bixi_panel *ctx)
+{
+	struct device *dev = &ctx->dsi->dev;
+	int ret;
+
+	if (ctx->boot_power_cycled)
+		return;
+	ctx->boot_power_cycled = true;
+
+	dev_info(dev, "cold power-cycling panel after bootloader handoff seq=%u\n",
+		 ctx->seq);
+
+	ret = regulator_enable(ctx->vddio);
+	if (ret) {
+		dev_warn(dev, "cold cycle vddio enable failed: %d\n", ret);
+		return;
+	}
+	ret = regulator_enable(ctx->vddd);
+	if (ret) {
+		dev_warn(dev, "cold cycle vddd enable failed: %d\n", ret);
+		regulator_disable(ctx->vddio);
+		return;
+	}
+	ret = regulator_enable(ctx->vci);
+	if (ret) {
+		dev_warn(dev, "cold cycle vci enable failed: %d\n", ret);
+		regulator_disable(ctx->vddd);
+		regulator_disable(ctx->vddio);
+		return;
+	}
+
+	bixi_panel_power_off(ctx);
+}
+
 static int bixi_panel_on(struct bixi_panel *ctx)
 {
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
@@ -701,6 +745,8 @@ static int bixi_panel_prepare_once(struct bixi_panel *ctx)
 	struct drm_dsc_picture_parameter_set pps;
 	u16 br = 0;
 	int ret;
+
+	bixi_panel_cold_cycle_once(ctx);
 
 	ret = bixi_panel_power_on(ctx);
 	if (ret)
