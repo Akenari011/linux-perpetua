@@ -126,6 +126,11 @@ const BUSUCP_DISABLE: u8 = 0x80;
 /// VBUS window error flags of `REG_FAULT_17`.
 const VBUS_ERRORHI: u8 = 0x10;
 const VBUS_ERRORLO: u8 = 0x08;
+/// Fatal fault masks matching stock `sc8541_dump_important_regs()`:
+/// 0x18: bit7=VBAT_OVP | bit4=IBAT_OCP | bit1=VBUS_OVP (ignore bit6 VBAT_OVP_ALARM).
+const FAULT_18_MASK: u8 = 0x92;
+/// 0x19: bit7=IBUS_OCP | bit5=IBUS_UCP_FALL.
+const FAULT_19_MASK: u8 = 0xA0;
 
 /// Period of the 2:1 charge pump control loop.
 const CP_POLL_INTERVAL_MS: u32 = 1000;
@@ -1179,7 +1184,7 @@ fn start_cp<Ctx: DeviceContext>(
             return Err("fault read failed during start");
         }
     };
-    if (faults[2] | faults[3]) != 0 {
+    if (faults[2] & FAULT_18_MASK) != 0 || (faults[3] & FAULT_19_MASK) != 0 {
         dev_warn!(
             dev.as_ref(),
             "SC8541: fault after OVPGATE enable: 0x17=0x{:02x} 0x18=0x{:02x} 0x19=0x{:02x}\n",
@@ -1442,7 +1447,7 @@ fn active_tick<Ctx: DeviceContext>(
     if telemetry.tdie_c >= CP_TDIE_MAX_C {
         return Err("TDIE >= 90 C");
     }
-    if (f18 | f19) != 0 {
+    if (f18 & FAULT_18_MASK) != 0 || (f19 & FAULT_19_MASK) != 0 {
         return Err("fault register non-zero");
     }
     if telemetry.vbus_mv < CP_VBUS_MIN_MV || telemetry.vbus_mv > CP_VBUS_MAX_MV {
@@ -1497,7 +1502,7 @@ fn active_tick<Ctx: DeviceContext>(
                     if s_tel.tdie_c >= CP_TDIE_MAX_C {
                         disable_slave(dev, slave, ctrl, "slave TDIE >= 90 C");
                         ctrl.slave_cooldown_ticks = CP_SLAVE_RETRY_COOLDOWN_TICKS;
-                    } else if (sf18 | sf19) != 0 {
+                    } else if (sf18 & FAULT_18_MASK) != 0 || (sf19 & FAULT_19_MASK) != 0 {
                         dev_warn!(
                             dev.as_ref(),
                             "SC8541: slave 0x{:02x} fault: 0x18=0x{:02x} 0x19=0x{:02x}\n",
