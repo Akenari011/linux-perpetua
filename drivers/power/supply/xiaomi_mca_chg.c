@@ -670,6 +670,8 @@ static void xiamca_sync(struct xiaomi_mca_chg *ctx)
 {
 	struct xiaomi_mca_status cur = {};
 	bool online_ok;
+	bool prev_online_ok;
+	bool notify_psy = false;
 	bool service_up;
 	u32 icl_ma, ichg_ma;
 	u32 jeita_ma;
@@ -701,12 +703,20 @@ static void xiamca_sync(struct xiaomi_mca_chg *ctx)
 		goto out_unlock;
 	}
 
+	prev_online_ok = ctx->last_st.online &&
+			 ctx->last_st.vbus_uv >= XMCA_VBUS_ONLINE_MIN_UV;
+	online_ok = cur.online && cur.vbus_uv >= XMCA_VBUS_ONLINE_MIN_UV;
+	notify_psy = !ctx->logged_once ||
+		     cur.online != ctx->last_st.online ||
+		     online_ok != prev_online_ok ||
+		     cur.real_type != ctx->last_st.real_type ||
+		     cur.chg_status != ctx->last_st.chg_status;
+
 	mutex_lock(&ctx->state_lock);
 	ctx->st = cur;
 	mutex_unlock(&ctx->state_lock);
 	xiamca_log_status(ctx, &cur);
 
-	online_ok = cur.online && cur.vbus_uv >= XMCA_VBUS_ONLINE_MIN_UV;
 	if (!online_ok) {
 		ctx->pd_9v_tried = false;
 		ctx->pd_pdos_done = false;
@@ -849,6 +859,8 @@ static void xiamca_sync(struct xiaomi_mca_chg *ctx)
 
 out_unlock:
 	mutex_unlock(&ctx->io_lock);
+	if (notify_psy && ctx->psy)
+		power_supply_changed(ctx->psy);
 }
 
 /*

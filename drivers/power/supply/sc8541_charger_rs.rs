@@ -10,13 +10,13 @@
 //! one-shot ADC readout of VBUS, IBUS, VBAT, IBAT and TDIE and logs the fault
 //! registers.
 //!
-//! When loaded with `enable_cp=1`, the master pump (`0x6a`) additionally arms a
+//! By default (`enable_cp=1`), the master pump (`0x6a`) additionally arms a
 //! one-second delayed work loop implementing a conservative 2:1 charge pump
 //! PPS fast-charge loop on top of the coordination helpers exported by
 //! `xiaomi_mca_chg`.  When `enable_dual=1` (the default) and the slave pump
 //! (`0x6c`) is registered, the loop brings the slave online in parallel for
-//! higher PPS power.  With the default `enable_cp=0` the driver only probes
-//! and never enables direct charging.
+//! higher PPS power.  Pass `enable_cp=0` to probe only without enabling
+//! direct charging.
 
 use kernel::{
     bindings,
@@ -1873,8 +1873,8 @@ kernel::prelude::module! {
     license: "GPL v2",
     params: {
         enable_cp: u8 {
-            default: 0,
-            description: "Enable the 2:1 charge pump PPS fast-charge loop on the master pump (0 = probe only, 1 = enable)",
+            default: 1,
+            description: "Enable the 2:1 charge pump PPS fast-charge loop on the master pump (0 = probe only, 1 = enable, default 1)",
         },
         enable_dual: u8 {
             default: 1,
