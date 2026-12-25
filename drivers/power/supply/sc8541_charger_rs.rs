@@ -193,10 +193,10 @@ const PPS_LOOP_FAST_ERR_MA: u32 = 800;
 
 /// Cell voltage, state of charge and temperature limits (temperatures are in 0.1 C).
 const CELL_VBAT_MIN_MV: u32 = 3300;
-const CELL_VBAT_CV_HOLD_MV: u32 = 4460;
-const CELL_VBAT_CV_TAPER_MV: u32 = 4480;
-const CELL_VBAT_MAX_MV: u32 = 4480;
-const CELL_VBAT_STOP_MV: u32 = 4495;
+const CELL_VBAT_CV_HOLD_MV: u32 = 4490;
+const CELL_VBAT_CV_TAPER_MV: u32 = 4515;
+const CELL_VBAT_MAX_MV: u32 = 4515;
+const CELL_VBAT_STOP_MV: u32 = 4535;
 const CELL_SOC_MAX: i32 = 90;
 const CELL_TEMP_MIN: i32 = 130;
 const CELL_TEMP_MAX: i32 = 450;
@@ -735,7 +735,7 @@ fn check_admission() -> Result<Admission, &'static str> {
         return Err("vbat_min < 3300 mV");
     }
     if cells.vbat_max_mv > CELL_VBAT_MAX_MV {
-        return Err("vbat_max > 4460 mV");
+        return Err("vbat_max > 4515 mV");
     }
     if cells.soc_max >= CELL_SOC_MAX {
         return Err("soc_max >= 90%");
@@ -1433,7 +1433,7 @@ fn active_tick<Ctx: DeviceContext>(
         .map_err(|_| "fault 0x19 read failed")?;
 
     if cells.vbat_max_mv >= CELL_VBAT_STOP_MV {
-        return Err("vbat_max >= 4490 mV");
+        return Err("vbat_max >= 4535 mV");
     }
     if cells.soc_max >= CELL_SOC_MAX {
         return Err("soc_max >= 90%");
