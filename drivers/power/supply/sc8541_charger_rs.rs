@@ -57,7 +57,12 @@ const REG_CHARGE_CTRL: u8 = 0x0F;
 const REG_WDT_CTRL: u8 = 0x10;
 const REG_11: u8 = 0x11;
 const REG_12: u8 = 0x12;
+const REG_13: u8 = 0x13;
+const REG_14: u8 = 0x14;
+const REG_16: u8 = 0x16;
+const REG_1C: u8 = 0x1C;
 const REG_20: u8 = 0x20;
+const REG_21: u8 = 0x21;
 const REG_ADC_CTRL: u8 = 0x23;
 
 /// IBUS ADC result, high then low byte.
@@ -66,6 +71,9 @@ const REG_IBUS_ADC_L: u8 = 0x26;
 /// VBUS ADC result, high then low byte.
 const REG_VBUS_ADC_H: u8 = 0x27;
 const REG_VBUS_ADC_L: u8 = 0x28;
+/// VOUT ADC result, high then low byte.
+const REG_VOUT_ADC_H: u8 = 0x2D;
+const REG_VOUT_ADC_L: u8 = 0x2E;
 /// VBAT ADC result, high then low byte.
 const REG_VBAT_ADC_H: u8 = 0x2F;
 const REG_VBAT_ADC_L: u8 = 0x30;
@@ -106,32 +114,41 @@ const VBUS_ERRORLO: u8 = 0x08;
 const CP_POLL_INTERVAL_MS: u32 = 1000;
 /// Number of loop ticks between telemetry log lines.
 const CP_TELEMETRY_INTERVAL_TICKS: u32 = 5;
-/// Delay after enabling the ADC before conversions are trusted.
+/// Delay after the initial PPS request before conversions are trusted.
 const CP_ADC_SETTLE_MS: i64 = 300;
+/// Delay after holding the main buck and enabling OVPGATE and the ADC before
+/// the pump VBAT conversion is trusted.
+const CP_OPEN_PATH_SETTLE_MS: i64 = 100;
 /// Cooldown ticks after a stop before another start attempt is allowed.
 const CP_RESTART_COOLDOWN_TICKS: u32 = 5;
 /// IBUS at which BUSUCP is re-enabled after a charge pump start.
 const CP_BUSUCP_ENABLE_IBUS_MA: u32 = 600;
+/// Initial PPS current requested while the main buck is held (the vendor
+/// `mca_quick_charge_open_path` requests 2000 mA before closing the path).
+const CP_OPEN_PATH_CURRENT_MA: u32 = 2000;
 /// VBUS window tuning: step, floor, attempts and settle delay.
-const CP_VBUS_TUNE_STEP_MV: u32 = 60;
+const CP_VBUS_TUNE_STEP_MV: u32 = 40;
 const CP_VBUS_TUNE_FLOOR_MV: u32 = 6800;
-const CP_VBUS_TUNE_ATTEMPTS: u32 = 8;
+const CP_VBUS_TUNE_ATTEMPTS: u32 = 10;
 const CP_VBUS_TUNE_SETTLE_MS: i64 = 200;
+/// Target VBUS window above twice the pump VBAT reading.
+const CP_VBUS_WINDOW_LOW_MV: u32 = 100;
+const CP_VBUS_WINDOW_HIGH_MV: u32 = 420;
 
 /// Runtime clamp for the `target_ibus_ma` module parameter.
 const TARGET_IBUS_MIN_MA: u32 = 1500;
 const TARGET_IBUS_MAX_MA: u32 = 4500;
-/// Maximum PPS current requested from the adapter (single pump hardware OCP is 4000 mA).
+/// Maximum PPS current requested from the adapter once the charge path is
+/// closed (single pump hardware OCP is 4000 mA).
 const PPS_REQ_MAX_MA: u32 = 3500;
 /// PPS capability and voltage limits.
 const PPS_MIN_VOLTAGE_MV: u32 = 9000;
 const PPS_MIN_CURRENT_MA: u32 = 2000;
-const PPS_START_FLOOR_MV: u32 = 7200;
 const PPS_LOOP_FLOOR_MV: u32 = 7000;
 const PPS_CEIL_MV: u32 = 10200;
 const PPS_STEP_MV: u32 = 20;
-/// Initial PPS voltage headroom above twice the highest cell voltage.
-const PPS_START_OFFSET_MV: u32 = 300;
+/// Initial PPS voltage headroom above twice the pump VBAT reading.
+const PPS_START_OFFSET_MV: u32 = 200;
 /// Closed-loop PPS voltage step.
 const PPS_LOOP_STEP_MV: u32 = 40;
 
@@ -315,10 +332,17 @@ fn dump_cp_diagnostics<Ctx: DeviceContext>(dev: &i2c::I2cClient<Ctx>, v_req_mv: 
         REG_FAULT_1A,
         REG_FAULT_1B,
         REG_05,
+        REG_0B,
         REG_CHARGE_CTRL,
+        REG_WDT_CTRL,
+        REG_13,
+        REG_14,
+        REG_16,
+        REG_1C,
+        REG_21,
         REG_OVPGATE_CTRL,
     ];
-    let mut vals = [0xffu8; 9];
+    let mut vals = [0xffu8; 16];
     for (val, reg) in vals.iter_mut().zip(regs) {
         if let Ok(v) = dev.smbus_read_byte_data(reg) {
             *val = v;
@@ -329,13 +353,17 @@ fn dump_cp_diagnostics<Ctx: DeviceContext>(dev: &i2c::I2cClient<Ctx>, v_req_mv: 
         .as_ref()
         .map(|t| (t.vbus_mv, t.vbat_mv))
         .unwrap_or((0, 0));
+    let vout_mv = read_adc(dev, REG_VOUT_ADC_H, REG_VOUT_ADC_L)
+        .map(|raw| u32::from(raw) * 125 / 100)
+        .unwrap_or(0);
     dev_warn!(
         dev.as_ref(),
-        "SC8541: CP mismatch state: PPS {} mV / {} mA, VBUS={} mV, VBAT={} mV, 0x15=0x{:02x} 0x17=0x{:02x} 0x18=0x{:02x} 0x19=0x{:02x} 0x1a=0x{:02x} 0x1b=0x{:02x} 0x05=0x{:02x} 0x0f=0x{:02x} 0x40=0x{:02x}\n",
+        "SC8541: CP mismatch state: PPS {} mV / {} mA, VBUS={} mV, VBAT={} mV, VOUT={} mV, 0x15=0x{:02x} 0x17=0x{:02x} 0x18=0x{:02x} 0x19=0x{:02x} 0x1a=0x{:02x} 0x1b=0x{:02x} 0x05=0x{:02x} 0x0b=0x{:02x} 0x0f=0x{:02x} 0x10=0x{:02x} 0x13=0x{:02x} 0x14=0x{:02x} 0x16=0x{:02x} 0x1c=0x{:02x} 0x21=0x{:02x} 0x40=0x{:02x}\n",
         v_req_mv,
         ma,
         vbus_mv,
         vbat_mv,
+        vout_mv,
         vals[0],
         vals[1],
         vals[2],
@@ -345,6 +373,13 @@ fn dump_cp_diagnostics<Ctx: DeviceContext>(dev: &i2c::I2cClient<Ctx>, v_req_mv: 
         vals[6],
         vals[7],
         vals[8],
+        vals[9],
+        vals[10],
+        vals[11],
+        vals[12],
+        vals[13],
+        vals[14],
+        vals[15],
     );
 }
 
@@ -655,8 +690,9 @@ fn stop_cp<Ctx: DeviceContext>(dev: &i2c::I2cClient<Ctx>, ctrl: &mut CpControl, 
     }
 }
 
-/// Idle -> Active transition: hold the main buck, negotiate PPS, enable
-/// OVPGATE and the ADC, verify health and finally enable the 2:1 charge path.
+/// Idle -> Active transition: hold the main buck, enable OVPGATE and the ADC,
+/// measure the pump VBAT, negotiate PPS into the 2:1 VBUS window, verify
+/// health and finally enable the 2:1 charge path.
 fn start_cp<Ctx: DeviceContext>(
     dev: &i2c::I2cClient<Ctx>,
     ctrl: &mut CpControl,
@@ -669,26 +705,9 @@ fn start_cp<Ctx: DeviceContext>(
         return Err("failed to hold main buck");
     }
 
-    // 2. Request an initial PPS voltage with 300 mV headroom above 2 * VBAT.
-    let hi = adm.pps.max_mv.min(PPS_CEIL_MV);
-    let mut v_req = round_down_pps_step(
-        (2 * adm.cells.vbat_max_mv + PPS_START_OFFSET_MV).clamp(PPS_START_FLOOR_MV, hi),
-    );
-    let ma = adm.pps.max_ma.min(PPS_REQ_MAX_MA);
-    if let Err(err) = pps_select(v_req, ma) {
-        dev_warn!(
-            dev.as_ref(),
-            "SC8541: initial PPS select ({} mV / {} mA) failed: {:?}\n",
-            v_req,
-            ma,
-            err
-        );
-        stop_cp(dev, ctrl, "initial PPS select failed");
-        return Err("initial PPS select failed");
-    }
-
-    // 3. Enable OVPGATE, then the ADC, and wait for the PPS voltage and
-    //    conversions to settle before sampling telemetry.
+    // 2. Enable OVPGATE and the ADC, then wait for the conversions to settle.
+    //    Sampling after the main buck is held avoids the inflated VBAT seen
+    //    while the main charger is still pushing current.
     if let Err(err) = set_ovpgate(dev, true) {
         dev_warn!(
             dev.as_ref(),
@@ -703,9 +722,8 @@ fn start_cp<Ctx: DeviceContext>(
         stop_cp(dev, ctrl, "ADC enable failed");
         return Err("ADC enable failed");
     }
-    delay::fsleep(Delta::from_millis(CP_ADC_SETTLE_MS));
+    delay::fsleep(Delta::from_millis(CP_OPEN_PATH_SETTLE_MS));
 
-    // 4. Verify the pump is healthy before enabling the charge path.
     let mut telemetry = match read_telemetry(dev) {
         Ok(telemetry) => telemetry,
         Err(err) => {
@@ -718,6 +736,32 @@ fn start_cp<Ctx: DeviceContext>(
             return Err("ADC read failed during start");
         }
     };
+
+    // 3. Request the initial PPS voltage with 200 mV headroom above 2 * VBAT,
+    //    using the pump VBAT, and the vendor open-path 2000 mA current.  The
+    //    charge loop raises the current to at most 3500 mA once the charge
+    //    path is closed.
+    let hi = adm.pps.max_mv.min(PPS_CEIL_MV);
+    let mut v_req = round_down_pps_step(
+        (2 * telemetry.vbat_mv + PPS_START_OFFSET_MV).clamp(CP_VBUS_TUNE_FLOOR_MV, hi),
+    );
+    let ma = adm.pps.max_ma.min(CP_OPEN_PATH_CURRENT_MA);
+    if let Err(err) = pps_select(v_req, ma) {
+        dev_warn!(
+            dev.as_ref(),
+            "SC8541: initial PPS select ({} mV / {} mA) failed: {:?}\n",
+            v_req,
+            ma,
+            err
+        );
+        stop_cp(dev, ctrl, "initial PPS select failed");
+        return Err("initial PPS select failed");
+    }
+    delay::fsleep(Delta::from_millis(CP_ADC_SETTLE_MS));
+
+    // 4. Read the VBUS error flags and fine-tune the PPS voltage into the 2:1
+    //    VBUS window: (0x17 & 0x18) == 0 and
+    //    2 * VBAT + 100 mV <= VBUS <= 2 * VBAT + 420 mV.
     let mut f17 = match dev.smbus_read_byte_data(REG_FAULT_17) {
         Ok(f17) => f17,
         Err(err) => {
@@ -731,79 +775,90 @@ fn start_cp<Ctx: DeviceContext>(
         }
     };
 
-    // 4a. Fine-tune the PPS voltage into the 2:1 VBUS window when 0x17
-    //     reports VBUS_ERRORHI (bit 4) or VBUS_ERRORLO (bit 3).
-    if f17 & (VBUS_ERRORHI | VBUS_ERRORLO) != 0 {
-        for attempt in 0..CP_VBUS_TUNE_ATTEMPTS {
-            if f17 & VBUS_ERRORHI != 0 {
-                v_req = v_req.saturating_sub(CP_VBUS_TUNE_STEP_MV);
-            } else {
-                v_req = v_req.saturating_add(CP_VBUS_TUNE_STEP_MV);
-            }
-            v_req = round_down_pps_step(v_req.clamp(CP_VBUS_TUNE_FLOOR_MV, hi));
-            if let Err(err) = pps_select(v_req, ma) {
-                dev_warn!(
-                    dev.as_ref(),
-                    "SC8541: PPS select during VBUS window tuning ({} mV / {} mA) failed: {:?}\n",
-                    v_req,
-                    ma,
-                    err
-                );
-                stop_cp(dev, ctrl, "PPS select during VBUS window tuning failed");
-                return Err("PPS select during VBUS window tuning failed");
-            }
-            delay::fsleep(Delta::from_millis(CP_VBUS_TUNE_SETTLE_MS));
-            telemetry = match read_telemetry(dev) {
-                Ok(telemetry) => telemetry,
-                Err(err) => {
-                    dev_warn!(
-                        dev.as_ref(),
-                        "SC8541: ADC read failed during VBUS window tuning: {:?}\n",
-                        err
-                    );
-                    stop_cp(dev, ctrl, "ADC read failed during VBUS window tuning");
-                    return Err("ADC read failed during VBUS window tuning");
-                }
-            };
-            f17 = match dev.smbus_read_byte_data(REG_FAULT_17) {
-                Ok(f17) => f17,
-                Err(err) => {
-                    dev_warn!(
-                        dev.as_ref(),
-                        "SC8541: 0x17 read failed during VBUS window tuning: {:?}\n",
-                        err
-                    );
-                    stop_cp(dev, ctrl, "0x17 read failed during VBUS window tuning");
-                    return Err("0x17 read failed during VBUS window tuning");
-                }
-            };
-            dev_info!(
-                dev.as_ref(),
-                "SC8541: VBUS window tune {}/{}: PPS {} mV, VBUS={} mV, VBAT={} mV, 0x17=0x{:02x}\n",
-                attempt + 1,
-                CP_VBUS_TUNE_ATTEMPTS,
-                v_req,
-                telemetry.vbus_mv,
-                telemetry.vbat_mv,
-                f17
-            );
-            if f17 & (VBUS_ERRORHI | VBUS_ERRORLO) == 0 {
-                break;
-            }
+    for attempt in 0..CP_VBUS_TUNE_ATTEMPTS {
+        let window_low = 2 * telemetry.vbat_mv + CP_VBUS_WINDOW_LOW_MV;
+        let window_high = 2 * telemetry.vbat_mv + CP_VBUS_WINDOW_HIGH_MV;
+        if f17 & (VBUS_ERRORHI | VBUS_ERRORLO) == 0
+            && telemetry.vbus_mv >= window_low
+            && telemetry.vbus_mv <= window_high
+        {
+            break;
         }
-        if f17 & (VBUS_ERRORHI | VBUS_ERRORLO) != 0 {
+
+        if f17 & VBUS_ERRORHI != 0 || telemetry.vbus_mv > window_high {
+            v_req = v_req.saturating_sub(CP_VBUS_TUNE_STEP_MV);
+        } else if f17 & VBUS_ERRORLO != 0 || telemetry.vbus_mv < window_low {
+            v_req = v_req.saturating_add(CP_VBUS_TUNE_STEP_MV);
+        }
+        v_req = round_down_pps_step(v_req.clamp(CP_VBUS_TUNE_FLOOR_MV, hi));
+        if let Err(err) = pps_select(v_req, ma) {
             dev_warn!(
                 dev.as_ref(),
-                "SC8541: VBUS window tuning failed after {} attempts: PPS {} mV, VBUS={} mV, VBAT={} mV, 0x17=0x{:02x}\n",
-                CP_VBUS_TUNE_ATTEMPTS,
+                "SC8541: PPS select during VBUS window tuning ({} mV / {} mA) failed: {:?}\n",
                 v_req,
-                telemetry.vbus_mv,
-                telemetry.vbat_mv,
-                f17
+                ma,
+                err
             );
-            stop_cp(dev, ctrl, "VBUS window tuning failed");
-            return Err("VBUS window tuning failed");
+            stop_cp(dev, ctrl, "PPS select during VBUS window tuning failed");
+            return Err("PPS select during VBUS window tuning failed");
         }
+        delay::fsleep(Delta::from_millis(CP_VBUS_TUNE_SETTLE_MS));
+        telemetry = match read_telemetry(dev) {
+            Ok(telemetry) => telemetry,
+            Err(err) => {
+                dev_warn!(
+                    dev.as_ref(),
+                    "SC8541: ADC read failed during VBUS window tuning: {:?}\n",
+                    err
+                );
+                stop_cp(dev, ctrl, "ADC read failed during VBUS window tuning");
+                return Err("ADC read failed during VBUS window tuning");
+            }
+        };
+        f17 = match dev.smbus_read_byte_data(REG_FAULT_17) {
+            Ok(f17) => f17,
+            Err(err) => {
+                dev_warn!(
+                    dev.as_ref(),
+                    "SC8541: 0x17 read failed during VBUS window tuning: {:?}\n",
+                    err
+                );
+                stop_cp(dev, ctrl, "0x17 read failed during VBUS window tuning");
+                return Err("0x17 read failed during VBUS window tuning");
+            }
+        };
+        dev_info!(
+            dev.as_ref(),
+            "SC8541: VBUS window tune {}/{}: PPS {} mV, VBUS={} mV, VBAT={} mV (window {}..{} mV), 0x17=0x{:02x}\n",
+            attempt + 1,
+            CP_VBUS_TUNE_ATTEMPTS,
+            v_req,
+            telemetry.vbus_mv,
+            telemetry.vbat_mv,
+            2 * telemetry.vbat_mv + CP_VBUS_WINDOW_LOW_MV,
+            2 * telemetry.vbat_mv + CP_VBUS_WINDOW_HIGH_MV,
+            f17
+        );
+    }
+    let window_low = 2 * telemetry.vbat_mv + CP_VBUS_WINDOW_LOW_MV;
+    let window_high = 2 * telemetry.vbat_mv + CP_VBUS_WINDOW_HIGH_MV;
+    if f17 & (VBUS_ERRORHI | VBUS_ERRORLO) != 0
+        || telemetry.vbus_mv < window_low
+        || telemetry.vbus_mv > window_high
+    {
+        dev_warn!(
+            dev.as_ref(),
+            "SC8541: VBUS window tuning failed after {} attempts: PPS {} mV, VBUS={} mV, VBAT={} mV (window {}..{} mV), 0x17=0x{:02x}\n",
+            CP_VBUS_TUNE_ATTEMPTS,
+            v_req,
+            telemetry.vbus_mv,
+            telemetry.vbat_mv,
+            window_low,
+            window_high,
+            f17
+        );
+        stop_cp(dev, ctrl, "VBUS window tuning failed");
+        return Err("VBUS window tuning failed");
     }
 
     let faults = match read_faults(dev) {
@@ -898,7 +953,7 @@ fn start_cp<Ctx: DeviceContext>(
     let target_ma = module_parameters::target_ibus_ma
         .value()
         .clamp(TARGET_IBUS_MIN_MA, TARGET_IBUS_MAX_MA)
-        .min(ma);
+        .min(adm.pps.max_ma.min(PPS_REQ_MAX_MA));
 
     ctrl.active = true;
     ctrl.v_req_mv = v_req;
