@@ -30,7 +30,7 @@
 #define XMCA_REQ_SIZE			276
 #define XMCA_RESP_SIZE			280
 #define XMCA_XFER_TIMEOUT		(2 * HZ)
-#define XMCA_POLL_INTERVAL		(5 * HZ)
+#define XMCA_POLL_INTERVAL		(3 * HZ)
 
 /* PMIH010x main-buck property IDs on owner 0x800a */
 #define XMCA_PROP_CHG_STATUS		0x2001
@@ -829,6 +829,21 @@ static void xiamca_sync(struct xiaomi_mca_chg *ctx)
 					 "selected 9V PPS APDO (%u mV, %u mA)\n",
 					 XMCA_9V_TARGET_MV, pps_ma);
 		}
+	} else if (enable_9v_pd && xiamca_is_pd_type(cur.real_type) &&
+		   !test_fixed_9v && ctx->pd_9v_kind == XMCA_PD_9V_PPS &&
+		   ctx->pd_9v_tried) {
+		u32 pps_ma = min_t(u32, ctx->pd_9v_ma, XMCA_PD_PPS_MAX_MA);
+		u32 sel = ((XMCA_9V_TARGET_MV / XMCA_PD_PPS_STEP_MV) << 16) |
+			  (pps_ma / XMCA_PD_PPS_STEP_MA);
+
+		/* PPS contracts require a keepalive request at least every 5-10 s. */
+		ret = xiamca_write_u32_locked(ctx,
+					      xiamca_pd_prop(ctx, XMCA_PD_PROP_PPS_SELECT),
+					      sel);
+		if (ret)
+			dev_warn_ratelimited(ctx->dev,
+					     "failed to refresh 9V PPS APDO: %d\n",
+					     ret);
 	}
 
 out_unlock:

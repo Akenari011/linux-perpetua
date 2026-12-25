@@ -93,6 +93,8 @@ const REG_FAULT_18: u8 = 0x18;
 const REG_FAULT_19: u8 = 0x19;
 const REG_FAULT_1A: u8 = 0x1a;
 const REG_FAULT_1B: u8 = 0x1b;
+const REG_FAULT_1D: u8 = 0x1d;
+const REG_FAULT_1E: u8 = 0x1e;
 
 /// Charge enable bit of `REG_CHARGE_CTRL` (bit 4).
 const CHARGE_ENABLE: u8 = 0x10;
@@ -201,9 +203,9 @@ const SAFETY_LIMITS: [FieldUpdate; 23] = [
     // 0x06: Bus OVP = 13000 mV -> (13000 - 7000) / 50 = 0x78.
     field(REG_BUS_OVP, 0xFF, 0x78),
     field(REG_07, 0xFF, 0xA2),
-    // 0x08: Bus OCP = 4000 mA -> bit 7 = 0, bits 4:0 = 0x03 (preserve bits 6:5).
+    // 0x08: Bus OCP = 4000 mA -> (4000 - 1000) / 250 = 0x0c in bits 4:0 (preserve bits 6:5).
     field(REG_BUS_OCP, 0x80, 0x00),
-    field(REG_BUS_OCP, 0x1F, 0x03),
+    field(REG_BUS_OCP, 0x1F, 0x0C),
     // 0x0A: set bits 3:2.
     field(REG_0A, 0x0C, 0x0C),
     field(REG_0B, 0xFF, 0x82),
@@ -939,7 +941,22 @@ fn start_cp<Ctx: DeviceContext>(
     }
     ctrl.busucp_enabled = false;
 
-    // 6. Enable the 2:1 charge path and verify bit 4 readback.
+    // 6. Clear any latched interrupt flags (0x1A..0x1E, read-to-clear) such as
+    //    VBUS_ERRORLO_FLAG (0x1C bit 3) latched while VBUS was at 5 V, matching
+    //    the stock IRQ handler before enabling the 2:1 charge path.
+    for _ in 0..2 {
+        for reg in [
+            REG_FAULT_1A,
+            REG_FAULT_1B,
+            REG_1C,
+            REG_FAULT_1D,
+            REG_FAULT_1E,
+        ] {
+            let _ = dev.smbus_read_byte_data(reg);
+        }
+    }
+
+    // 7. Enable the 2:1 charge path and verify bit 4 readback.
     if let Err(err) = set_bits(dev, REG_CHARGE_CTRL, CHARGE_ENABLE) {
         dev_warn!(
             dev.as_ref(),
@@ -949,6 +966,7 @@ fn start_cp<Ctx: DeviceContext>(
         stop_cp(dev, ctrl, "charge enable failed");
         return Err("charge enable failed");
     }
+    delay::fsleep(Delta::from_millis(20));
     let value = match dev.smbus_read_byte_data(REG_CHARGE_CTRL) {
         Ok(value) => value,
         Err(err) => {
