@@ -64,6 +64,7 @@ const REG_1C: u8 = 0x1C;
 const REG_20: u8 = 0x20;
 const REG_21: u8 = 0x21;
 const REG_ADC_CTRL: u8 = 0x23;
+const REG_24: u8 = 0x24;
 
 /// IBUS ADC result, high then low byte.
 const REG_IBUS_ADC_H: u8 = 0x25;
@@ -85,6 +86,7 @@ const REG_TDIE_ADC_H: u8 = 0x37;
 const REG_TDIE_ADC_L: u8 = 0x38;
 /// OVPGATE control: bit 6 is the manual enable, bit 5 enables the gate.
 const REG_OVPGATE_CTRL: u8 = 0x40;
+const REG_41: u8 = 0x41;
 
 /// Fault status registers.
 const REG_FAULT_15: u8 = 0x15;
@@ -182,11 +184,14 @@ const fn field(reg: u8, mask: u8, value: u8) -> FieldUpdate {
 ///
 /// Entries are applied in order with [`update_bits`].  A mask of `0xff`
 /// replaces the whole register; a smaller mask keeps the other bits.
-const SAFETY_LIMITS: [FieldUpdate; 19] = [
-    // 0x0F: clear bit 7 (charge pump enable) and bit 4 (charge enable).
+const SAFETY_LIMITS: [FieldUpdate; 23] = [
+    // 0x0F: clear bit 7 (REG_RST) and bit 4 (charge enable).
     field(REG_CHARGE_CTRL, CHARGE_PUMP_ENABLE | CHARGE_ENABLE, 0x00),
-    // 0x10: enable the watchdog timer (bit 2).
+    // 0x10: disable watchdog timer (bit 2 = 1), matching sc8541_init_device().
     field(REG_WDT_CTRL, 0x04, 0x04),
+    // 0x23/0x24: continuous ADC mode (bit 6 = 0) and enable all ADC channels.
+    field(REG_ADC_CTRL, 0x43, 0x00),
+    field(REG_24, 0x7F, 0x00),
     // 0x00: Vbat OVP = 4950 mV -> (4950 - 3840) / 10 = 0x6f, bit 7 = 0.
     field(REG_VBAT_OVP, 0xFF, 0x6F),
     // 0x01: Vbat OVP alarm = 4600 mV -> (4600 - 3840) / 10 = 0x4c, bit 7 = 0.
@@ -198,8 +203,9 @@ const SAFETY_LIMITS: [FieldUpdate; 19] = [
     // 0x06: Bus OVP = 13000 mV -> (13000 - 7000) / 50 = 0x78.
     field(REG_BUS_OVP, 0xFF, 0x78),
     field(REG_07, 0xFF, 0xA2),
-    // 0x08: Bus OCP = 4000 mA -> (4000 - 1000) / 1000 = 0x03.
-    field(REG_BUS_OCP, 0xFF, 0x03),
+    // 0x08: Bus OCP = 4000 mA -> bit 7 = 0, bits 4:0 = 0x03 (preserve bits 6:5).
+    field(REG_BUS_OCP, 0x80, 0x00),
+    field(REG_BUS_OCP, 0x1F, 0x03),
     // 0x0A: set bits 3:2.
     field(REG_0A, 0x0C, 0x0C),
     field(REG_0B, 0xFF, 0x82),
@@ -207,7 +213,9 @@ const SAFETY_LIMITS: [FieldUpdate; 19] = [
     field(REG_0D, 0xFF, 0x00),
     // 0x0E: USB OVP = 14000 mV -> 0x60 in bits 7:5.
     field(REG_USB_OVP, 0xE0, 0x60),
-    field(REG_11, 0xFF, 0x7C),
+    // 0x11: set bits 3:2 and 6:4, preserving bit 7 and bits 1:0.
+    field(REG_11, 0x0C, 0x0C),
+    field(REG_11, 0x70, 0x70),
     // 0x12: set bit 7.
     field(REG_12, 0x80, 0x80),
     // 0x20: set bit 5.
@@ -380,6 +388,22 @@ fn dump_cp_diagnostics<Ctx: DeviceContext>(dev: &i2c::I2cClient<Ctx>, v_req_mv: 
         vals[13],
         vals[14],
         vals[15],
+    );
+    let mut low = [0xffu8; 19];
+    for (i, slot) in low.iter_mut().enumerate() {
+        if let Ok(v) = dev.smbus_read_byte_data(i as u8) {
+            *slot = v;
+        }
+    }
+    let r23 = dev.smbus_read_byte_data(REG_ADC_CTRL).unwrap_or(0xff);
+    let r24 = dev.smbus_read_byte_data(REG_24).unwrap_or(0xff);
+    let r41 = dev.smbus_read_byte_data(REG_41).unwrap_or(0xff);
+    dev_warn!(
+        dev.as_ref(),
+        "SC8541: regs 00..12: {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} | 23={:02x} 24={:02x} 41={:02x}\n",
+        low[0], low[1], low[2], low[3], low[4], low[5], low[6], low[7], low[8], low[9],
+        low[10], low[11], low[12], low[13], low[14], low[15], low[16], low[17], low[18],
+        r23, r24, r41,
     );
 }
 
@@ -1222,7 +1246,8 @@ impl i2c::Driver for Sc8541Charger {
         program_safety_limits(idev)?;
         report_telemetry(idev, id)?;
 
-        let is_master = idev.addr() == MASTER_ADDR;
+        let selected_addr = module_parameters::cp_addr.value();
+        let is_master = idev.addr() == selected_addr;
         let arm_loop = is_master && module_parameters::enable_cp.value() != 0;
         let target_ma = module_parameters::target_ibus_ma
             .value()
@@ -1286,6 +1311,10 @@ kernel::module_i2c_driver! {
         target_ibus_ma: u32 {
             default: 2500,
             description: "Target pump input current in mA for the closed loop (clamped to 1500..4500)",
+        },
+        cp_addr: u16 {
+            default: MASTER_ADDR,
+            description: "I2C address of the pump to drive (default 0x6a, slave is 0x6c)",
         },
     },
 }
