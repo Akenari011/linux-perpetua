@@ -209,6 +209,11 @@ fn program_safety_limits<Ctx: DeviceContext>(dev: &i2c::I2cClient<Ctx>) -> Resul
     for update in &SAFETY_LIMITS {
         update_bits(dev, update.reg, update.mask, update.value)?;
     }
+    // Open OVPGATE right after the safety thresholds are programmed, matching the
+    // vendor `sc8541_init_device()`.  OVPGATE is the input isolation switch in
+    // series between USB-IN and the PMIH010x main charger; leaving it closed
+    // starves the main charger of VBUS.
+    set_ovpgate(dev, true)?;
     Ok(())
 }
 
@@ -541,14 +546,10 @@ fn stop_cp<Ctx: DeviceContext>(dev: &i2c::I2cClient<Ctx>, ctrl: &mut CpControl, 
             err
         );
     }
-    // 0x40: set bit 6 then clear bit 5, with readback verification.
-    if let Err(err) = set_ovpgate(dev, false) {
-        dev_warn!(
-            dev.as_ref(),
-            "SC8541: failed to disable OVPGATE: {:?}\n",
-            err
-        );
-    }
+    // Never disable OVPGATE here: it is the input isolation switch between
+    // USB-IN and the PMIH010x main charger, so closing it would cut VBUS to
+    // the main charger.  The vendor `mca_strategy_quickchg` exit path leaves
+    // OVPGATE enabled as well.
     // 0x23 &= ~0x80: disable the ADC.
     if let Err(err) = clear_bits(dev, REG_ADC_CTRL, ADC_ENABLE) {
         dev_warn!(dev.as_ref(), "SC8541: failed to disable ADC: {:?}\n", err);
@@ -583,8 +584,8 @@ fn stop_cp<Ctx: DeviceContext>(dev: &i2c::I2cClient<Ctx>, ctrl: &mut CpControl, 
     }
 }
 
-/// Idle -> Active transition: hold the main buck, negotiate PPS, enable the
-/// ADC and OVPGATE, verify health and finally enable the 2:1 charge path.
+/// Idle -> Active transition: hold the main buck, negotiate PPS, enable
+/// OVPGATE and the ADC, verify health and finally enable the 2:1 charge path.
 fn start_cp<Ctx: DeviceContext>(
     dev: &i2c::I2cClient<Ctx>,
     ctrl: &mut CpControl,
@@ -615,13 +616,8 @@ fn start_cp<Ctx: DeviceContext>(
         return Err("initial PPS select failed");
     }
 
-    // 3. Enable ADC, let conversions settle, then enable OVPGATE.
-    if let Err(err) = set_bits(dev, REG_ADC_CTRL, ADC_ENABLE) {
-        dev_warn!(dev.as_ref(), "SC8541: failed to enable ADC: {:?}\n", err);
-        stop_cp(dev, ctrl, "ADC enable failed");
-        return Err("ADC enable failed");
-    }
-    delay::fsleep(Delta::from_millis(CP_ADC_SETTLE_MS));
+    // 3. Enable OVPGATE, then the ADC, and wait for the PPS voltage and
+    //    conversions to settle before sampling telemetry.
     if let Err(err) = set_ovpgate(dev, true) {
         dev_warn!(
             dev.as_ref(),
@@ -631,6 +627,12 @@ fn start_cp<Ctx: DeviceContext>(
         stop_cp(dev, ctrl, "OVPGATE enable failed");
         return Err("OVPGATE enable failed");
     }
+    if let Err(err) = set_bits(dev, REG_ADC_CTRL, ADC_ENABLE) {
+        dev_warn!(dev.as_ref(), "SC8541: failed to enable ADC: {:?}\n", err);
+        stop_cp(dev, ctrl, "ADC enable failed");
+        return Err("ADC enable failed");
+    }
+    delay::fsleep(Delta::from_millis(CP_ADC_SETTLE_MS));
 
     // 4. Verify the pump is healthy before enabling the charge path.
     let telemetry = match read_telemetry(dev) {
