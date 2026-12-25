@@ -788,6 +788,24 @@
 	firmware-name = "qcom/sm8750/xiaomi/bixi/gen80000_zap.mbn";
 };
 
+&i2c0 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	nfc@28 {
+		compatible = "nxp,nxp-nci-i2c";
+		reg = <0x28>;
+
+		interrupts-extended = <&tlmm 75 IRQ_TYPE_LEVEL_HIGH>,
+				      <&tlmm 35 IRQ_TYPE_EDGE_BOTH>;
+		interrupt-names = "irq", "clkreq";
+		enable-gpios = <&tlmm 34 GPIO_ACTIVE_HIGH>;
+
+		pinctrl-0 = <&nfc_default>;
+		pinctrl-names = "default";
+	};
+};
+
 &i2c5 {
 	/* SE5 firmware runs in FIFO mode (FIFO_IF_DISABLE=0), not GPI DMA. */
 	status = "okay";
@@ -824,6 +842,11 @@
 	sc8541_slave: charge-pump@6c {
 		compatible = "southchip,sc8541", "sc8541_slave";
 		reg = <0x6c>;
+	};
+
+	sc96281_wls: wireless-charger@33 {
+		compatible = "sc,sc96281-wireless-charger";
+		reg = <0x33>;
 	};
 };
 
@@ -1117,6 +1140,29 @@
 		function = "gpio";
 		drive-strength = <2>;
 		bias-pull-down;
+	};
+
+	nfc_default: nfc-default-state {
+		int-pins {
+			pins = "gpio75";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-down;
+		};
+
+		en-pins {
+			pins = "gpio34";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+
+		clkreq-pins {
+			pins = "gpio35";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
 	};
 
 	disp_prim_reset_active: disp-prim-reset-active-state {
