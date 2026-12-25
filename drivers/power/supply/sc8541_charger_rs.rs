@@ -983,49 +983,39 @@ impl i2c::Driver for Sc8541Charger {
             .value()
             .clamp(TARGET_IBUS_MIN_MA, TARGET_IBUS_MAX_MA);
 
-        let init = move |slot: *mut Arc<Sc8541Data>| -> Result<(), Error> {
-            let client: ARef<i2c::I2cClient> = idev.into();
-            let data = Arc::pin_init::<Error>(
-                try_pin_init!(Sc8541Data {
-                    idev: client,
-                    work <- new_delayed_work!("Sc8541Data::cp_work"),
-                    control <- new_mutex!(CpControl::new(), "Sc8541Data::control"),
-                }),
-                GFP_KERNEL,
-            )?;
+        let client: ARef<i2c::I2cClient> = idev.into();
+        let data = Arc::pin_init::<Error>(
+            try_pin_init!(Sc8541Data {
+                idev: client,
+                work <- new_delayed_work!("Sc8541Data::cp_work"),
+                control <- new_mutex!(CpControl::new(), "Sc8541Data::control"),
+            }),
+            GFP_KERNEL,
+        )?;
 
-            if arm_loop {
-                workqueue::system_dfl()
-                    .enqueue_delayed(data.clone(), msecs_to_jiffies(CP_POLL_INTERVAL_MS))
-                    .map_err(|_| EIO)?;
-                {
-                    let mut ctrl = data.control.lock();
-                    ctrl.started = true;
-                }
-                dev_info!(
-                    idev.as_ref(),
-                    "SC8541 at 0x{:02x}: 2:1 charge pump loop armed (enable_cp=1, target_ibus_ma={} mA)\n",
-                    idev.addr(),
-                    target_ma,
-                );
-            } else if is_master {
-                dev_info!(
-                    idev.as_ref(),
-                    "SC8541 at 0x{:02x}: 2:1 charge pump disabled (enable_cp=0), probe only\n",
-                    idev.addr(),
-                );
+        if arm_loop {
+            workqueue::system_dfl()
+                .enqueue_delayed(data.clone(), msecs_to_jiffies(CP_POLL_INTERVAL_MS))
+                .map_err(|_| EIO)?;
+            {
+                let mut ctrl = data.control.lock();
+                ctrl.started = true;
             }
+            dev_info!(
+                dev,
+                "SC8541 at 0x{:02x}: 2:1 charge pump loop armed (enable_cp=1, target_ibus_ma={} mA)\n",
+                idev.addr(),
+                target_ma,
+            );
+        } else if is_master {
+            dev_info!(
+                dev,
+                "SC8541 at 0x{:02x}: 2:1 charge pump disabled (enable_cp=0), probe only\n",
+                idev.addr(),
+            );
+        }
 
-            // SAFETY: `slot` is valid for writes per the `pin_init_from_closure` contract.
-            unsafe { slot.write(data) };
-            Ok(())
-        };
-
-        // SAFETY: On success the closure writes a fully initialised `Arc<Sc8541Data>` to
-        // `slot`; on error it leaves `slot` uninitialised and drops any temporary state.
-        // Arming the work item inside the initialiser ensures the loop is only started after
-        // `set_drvdata()` has successfully allocated the driver data.
-        unsafe { pin_init::pin_init_from_closure::<Arc<Sc8541Data>, Error>(init) }
+        Ok(data)
     }
 
     fn shutdown<'bound>(idev: &'bound i2c::I2cClient<Core<'_>>, this: Pin<&Self::Data<'bound>>) {
