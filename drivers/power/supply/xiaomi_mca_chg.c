@@ -57,7 +57,11 @@
 #define XMCA_PD_PROP_PPS_SELECT	0x2101a
 #define XMCA_PD_PROP_FIXED_VOLT	0x2101b
 #define XMCA_PD_PROP_PPS_STATUS	0x2101c
+#define XMCA_PD_PROP_PPS_MAX_VOLT	0x2101f
 #define XMCA_PD_PROP_CC_STATUS	0x21026
+
+/* Older modem_a ADSP firmware shifts the 0x210xx PD prop table down by 3. */
+#define XMCA_PD_PROP_DELTA_LEGACY	3
 
 #define XMCA_PD_MAX_PDOS		7
 #define XMCA_PD_PDO_WORDS		3
@@ -65,6 +69,7 @@
 #define XMCA_PD_PPS_STEP_MV		20
 #define XMCA_PD_PPS_STEP_MA		50
 #define XMCA_PD_PPS_MAX_MA		2000
+#define XMCA_PD_5V_MV			5000
 
 #define XMCA_VBUS_ONLINE_MIN_UV	4200000
 #define XMCA_9V_VBUS_MIN_UV		8400000
@@ -136,6 +141,7 @@ struct xiaomi_mca_chg {
 	bool charging_enabled;
 	bool pd_9v_tried;
 	bool pd_pdos_done;
+	int pd_prop_delta;		/* ADSP 0x210xx table shift: 0 or -3 */
 	enum xiamca_pd_9v_kind pd_9v_kind;
 	u32 pd_9v_ma;
 	u32 jeita_ichg_ma;
@@ -148,6 +154,12 @@ struct xiaomi_mca_chg {
 	struct notifier_block psy_nb;
 	struct power_supply *psy;
 };
+
+/* Map a HyperOS 4 PD prop ID to the active ADSP firmware's 0x210xx table. */
+static inline u32 xiamca_pd_prop(const struct xiaomi_mca_chg *ctx, u32 base)
+{
+	return (u32)((int)base + ctx->pd_prop_delta);
+}
 
 static bool readonly_probe;
 module_param(readonly_probe, bool, 0444);
@@ -409,11 +421,26 @@ static u32 xiamca_jeita_limit_ma(struct xiaomi_mca_chg *ctx, int *t_min,
  * (0x21012) and the PPS capabilities (0x21017/0x21016); remember a 9V Fixed
  * PDO, or a 9V-capable PPS APDO when no fixed option exists.  Only PDOs
  * with max_mv > 0 && max_ma > 0 are logged.
+ *
+ * Older modem_a ADSP firmware shifts the whole 0x210xx PD table down by 3
+ * (PDO list at 0x21011 instead of 0x21014); probe that table once when the
+ * default 0x21014 read yields no valid PDO and remember the delta.
  */
+static bool xiamca_pdo_is_valid(const __le32 *raw)
+{
+	u32 min_mv = le32_to_cpu(raw[0]);
+	u32 max_mv = le32_to_cpu(raw[1]);
+	u32 max_ma = le32_to_cpu(raw[2]);
+
+	return min_mv >= 3000 && min_mv <= 25000 &&
+	       max_mv >= 3000 && max_mv <= 25000 &&
+	       max_ma >= 100 && max_ma <= 10000;
+}
+
 static void xiamca_read_pdos_locked(struct xiaomi_mca_chg *ctx, u32 real_type)
 {
 	__le32 raw[XMCA_PD_MAX_PDOS * XMCA_PD_PDO_WORDS] = {};
-	u32 svid = 0, pps_apdo_max = 0, pps_max_cur = 0;
+	u32 svid = 0, pps_apdo_max = 0, pps_max_cur = 0, pps_max_volt = 0;
 	u32 pe_state, typec_mode, cc_orient, cc_status, uvdm, ibus;
 	u32 adapter_id, usb_vid, product_vdo, pps_status;
 	unsigned int i;
@@ -423,6 +450,23 @@ static void xiamca_read_pdos_locked(struct xiaomi_mca_chg *ctx, u32 real_type)
 	ctx->pd_9v_ma = 0;
 
 	ret = xiamca_read_raw(ctx, XMCA_PD_PROP_PDOS, raw, sizeof(raw));
+	if (ret || !xiamca_pdo_is_valid(raw)) {
+		__le32 legacy[XMCA_PD_MAX_PDOS * XMCA_PD_PDO_WORDS] = {};
+		int lret;
+
+		lret = xiamca_read_raw(ctx,
+				       XMCA_PD_PROP_PDOS - XMCA_PD_PROP_DELTA_LEGACY,
+				       legacy, sizeof(legacy));
+		if (!lret && le32_to_cpu(legacy[0]) == XMCA_PD_5V_MV &&
+		    le32_to_cpu(legacy[2]) > 0) {
+			ctx->pd_prop_delta = -XMCA_PD_PROP_DELTA_LEGACY;
+			memcpy(raw, legacy, sizeof(raw));
+			ret = 0;
+			dev_info(ctx->dev,
+				 "detected legacy ADSP PD prop table (delta=%d)\n",
+				 ctx->pd_prop_delta);
+		}
+	}
 	if (ret) {
 		dev_warn_ratelimited(ctx->dev, "failed to read PD PDO list: %d\n",
 				     ret);
@@ -454,40 +498,59 @@ static void xiamca_read_pdos_locked(struct xiaomi_mca_chg *ctx, u32 real_type)
 	}
 
 	dev_info(ctx->dev,
-		 "PD raw 0x21014[0..8]: %08x %08x %08x | %08x %08x %08x | %08x %08x %08x\n",
+		 "PD raw %#x[0..8]: %08x %08x %08x | %08x %08x %08x | %08x %08x %08x\n",
+		 xiamca_pd_prop(ctx, XMCA_PD_PROP_PDOS),
 		 le32_to_cpu(raw[0]), le32_to_cpu(raw[1]), le32_to_cpu(raw[2]),
 		 le32_to_cpu(raw[3]), le32_to_cpu(raw[4]), le32_to_cpu(raw[5]),
 		 le32_to_cpu(raw[6]), le32_to_cpu(raw[7]), le32_to_cpu(raw[8]));
 
-	ret = xiamca_read_u32_locked(ctx, XMCA_PD_PROP_ADAPTER_SVID, &svid);
+	ret = xiamca_read_u32_locked(ctx,
+				     xiamca_pd_prop(ctx, XMCA_PD_PROP_ADAPTER_SVID),
+				     &svid);
 	if (!ret)
-		ret = xiamca_read_u32_locked(ctx, XMCA_PD_PROP_PPS_APDO_MAX,
+		ret = xiamca_read_u32_locked(ctx,
+					     xiamca_pd_prop(ctx, XMCA_PD_PROP_PPS_APDO_MAX),
 					     &pps_apdo_max);
 	if (!ret)
-		ret = xiamca_read_u32_locked(ctx, XMCA_PD_PROP_PPS_MAX_CUR,
+		ret = xiamca_read_u32_locked(ctx,
+					     xiamca_pd_prop(ctx, XMCA_PD_PROP_PPS_MAX_CUR),
 					     &pps_max_cur);
+	if (!ret)
+		ret = xiamca_read_u32_locked(ctx,
+					     xiamca_pd_prop(ctx, XMCA_PD_PROP_PPS_MAX_VOLT),
+					     &pps_max_volt);
 	if (ret)
 		dev_warn_ratelimited(ctx->dev, "failed to read PD info: %d\n",
 				     ret);
 	else
 		dev_info(ctx->dev,
-			 "PD info: svid=0x%04x pps_apdo_max=%u pps_max_cur=%u mA\n",
-			 svid, pps_apdo_max, pps_max_cur);
+			 "PD info: svid=0x%04x pps_apdo_max=%u pps_max_cur=%u mA pps_max_volt=%u mV\n",
+			 svid, pps_apdo_max, pps_max_cur, pps_max_volt);
 
-	pe_state = xiamca_read_u32_or_ffff_locked(ctx, XMCA_PD_PROP_CURRENT_STATE);
-	typec_mode = xiamca_read_u32_or_ffff_locked(ctx, XMCA_PD_PROP_TYPEC_MODE);
-	cc_orient = xiamca_read_u32_or_ffff_locked(ctx, XMCA_PD_PROP_CC_ORIENTATION);
-	cc_status = xiamca_read_u32_or_ffff_locked(ctx, XMCA_PD_PROP_CC_STATUS);
-	uvdm = xiamca_read_u32_or_ffff_locked(ctx, XMCA_PD_PROP_UVDM_STATE);
+	pe_state = xiamca_read_u32_or_ffff_locked(ctx,
+						  xiamca_pd_prop(ctx, XMCA_PD_PROP_CURRENT_STATE));
+	typec_mode = xiamca_read_u32_or_ffff_locked(ctx,
+						    xiamca_pd_prop(ctx, XMCA_PD_PROP_TYPEC_MODE));
+	cc_orient = xiamca_read_u32_or_ffff_locked(ctx,
+						   xiamca_pd_prop(ctx,
+								  XMCA_PD_PROP_CC_ORIENTATION));
+	cc_status = xiamca_read_u32_or_ffff_locked(ctx,
+						   xiamca_pd_prop(ctx, XMCA_PD_PROP_CC_STATUS));
+	uvdm = xiamca_read_u32_or_ffff_locked(ctx,
+					      xiamca_pd_prop(ctx, XMCA_PD_PROP_UVDM_STATE));
 	ibus = xiamca_read_u32_or_ffff_locked(ctx, XMCA_PROP_IBUS_UA);
 	dev_info(ctx->dev,
 		 "PD state: pe_state=%u typec_mode=%u cc_orient=%u cc_status=%u uvdm=%u ibus=%u\n",
 		 pe_state, typec_mode, cc_orient, cc_status, uvdm, ibus);
 
-	adapter_id = xiamca_read_u32_or_ffff_locked(ctx, XMCA_PD_PROP_ADAPTER_ID);
-	usb_vid = xiamca_read_u32_or_ffff_locked(ctx, XMCA_PD_PROP_USB_VID);
-	product_vdo = xiamca_read_u32_or_ffff_locked(ctx, XMCA_PD_PROP_PRODUCT_VDO);
-	pps_status = xiamca_read_u32_or_ffff_locked(ctx, XMCA_PD_PROP_PPS_STATUS);
+	adapter_id = xiamca_read_u32_or_ffff_locked(ctx,
+						    xiamca_pd_prop(ctx, XMCA_PD_PROP_ADAPTER_ID));
+	usb_vid = xiamca_read_u32_or_ffff_locked(ctx,
+						 xiamca_pd_prop(ctx, XMCA_PD_PROP_USB_VID));
+	product_vdo = xiamca_read_u32_or_ffff_locked(ctx,
+						     xiamca_pd_prop(ctx, XMCA_PD_PROP_PRODUCT_VDO));
+	pps_status = xiamca_read_u32_or_ffff_locked(ctx,
+						    xiamca_pd_prop(ctx, XMCA_PD_PROP_PPS_STATUS));
 	dev_info(ctx->dev,
 		 "PD ids: adapter_id=0x%08x vid=0x%08x vdo=0x%08x pps_status=0x%08x\n",
 		 adapter_id, usb_vid, product_vdo, pps_status);
@@ -620,6 +683,7 @@ static void xiamca_sync(struct xiaomi_mca_chg *ctx)
 		ctx->pd_pdos_done = false;
 		ctx->pd_9v_kind = XMCA_PD_9V_NONE;
 		ctx->pd_9v_ma = 0;
+		ctx->pd_prop_delta = 0;
 	}
 
 	if (cur.online && xiamca_is_pd_type(cur.real_type) &&
@@ -690,13 +754,16 @@ static void xiamca_sync(struct xiaomi_mca_chg *ctx)
 	    (test_fixed_9v || ctx->pd_9v_kind != XMCA_PD_9V_NONE)) {
 		ctx->pd_9v_tried = true;
 		if (test_fixed_9v) {
-			ret = xiamca_write_u32_locked(ctx, XMCA_PD_PROP_FIXED_VOLT,
+			ret = xiamca_write_u32_locked(ctx,
+						      xiamca_pd_prop(ctx, XMCA_PD_PROP_FIXED_VOLT),
 						      XMCA_9V_TARGET_MV);
 			dev_info(ctx->dev,
-				 "test_fixed_9v: 0x2101b=%u ret=%d\n",
+				 "test_fixed_9v: %#x=%u ret=%d\n",
+				 xiamca_pd_prop(ctx, XMCA_PD_PROP_FIXED_VOLT),
 				 XMCA_9V_TARGET_MV, ret);
 		} else if (ctx->pd_9v_kind == XMCA_PD_9V_FIXED) {
-			ret = xiamca_write_u32_locked(ctx, XMCA_PD_PROP_FIXED_VOLT,
+			ret = xiamca_write_u32_locked(ctx,
+						      xiamca_pd_prop(ctx, XMCA_PD_PROP_FIXED_VOLT),
 						      XMCA_9V_TARGET_MV);
 			if (ret)
 				dev_warn(ctx->dev,
@@ -712,7 +779,8 @@ static void xiamca_sync(struct xiaomi_mca_chg *ctx)
 			u32 sel = ((XMCA_9V_TARGET_MV / XMCA_PD_PPS_STEP_MV) << 16) |
 				  (pps_ma / XMCA_PD_PPS_STEP_MA);
 
-			ret = xiamca_write_u32_locked(ctx, XMCA_PD_PROP_PPS_SELECT,
+			ret = xiamca_write_u32_locked(ctx,
+						      xiamca_pd_prop(ctx, XMCA_PD_PROP_PPS_SELECT),
 						      sel);
 			if (ret)
 				dev_warn(ctx->dev,
