@@ -164,7 +164,7 @@ const OVPGATE_RETRY_MS: i64 = 10;
 /// `I2C_M_RD` flag of `struct i2c_msg`.
 const I2C_M_RD_FLAG: u16 = 0x0001;
 
-/// Coordination helpers exported by `xiaomi_mca_chg` (`EXPORT_SYMBOL_GPL`).
+// Coordination helpers exported by `xiaomi_mca_chg` (`EXPORT_SYMBOL_GPL`).
 extern "C" {
     fn xiaomi_mca_set_rev_boost_mv(mv: u32) -> i32;
     fn xiaomi_mca_set_rev_boost_enable(enable: bool) -> i32;
@@ -420,7 +420,7 @@ fn sc8541_read_u8<Ctx: DeviceContext>(dev: &i2c::I2cClient<Ctx>, reg: u8) -> Res
 }
 
 fn sc8541_write_u8<Ctx: DeviceContext>(dev: &i2c::I2cClient<Ctx>, reg: u8, val: u8) -> Result {
-    let mut payload = [reg, val];
+    let payload = [reg, val];
     i2c_write(dev, SC8541_MASTER_ADDR, &payload)
 }
 
@@ -743,7 +743,7 @@ fn active_tick<Ctx: DeviceContext>(
     }
 
     if let Some(deadline) = ctrl.deadline {
-        if Instant::<Monotonic>::now() >= deadline {
+        if !deadline.elapsed().is_negative() {
             return Err(ctrl.deadline_reason);
         }
     }
