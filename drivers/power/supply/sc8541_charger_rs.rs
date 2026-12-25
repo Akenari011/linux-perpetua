@@ -193,10 +193,10 @@ const PPS_LOOP_FAST_ERR_MA: u32 = 800;
 
 /// Cell voltage, state of charge and temperature limits (temperatures are in 0.1 C).
 const CELL_VBAT_MIN_MV: u32 = 3300;
-const CELL_VBAT_CV_HOLD_MV: u32 = 4420;
-const CELL_VBAT_CV_TAPER_MV: u32 = 4450;
-const CELL_VBAT_MAX_MV: u32 = 4460;
-const CELL_VBAT_STOP_MV: u32 = 4490;
+const CELL_VBAT_CV_HOLD_MV: u32 = 4460;
+const CELL_VBAT_CV_TAPER_MV: u32 = 4480;
+const CELL_VBAT_MAX_MV: u32 = 4480;
+const CELL_VBAT_STOP_MV: u32 = 4495;
 const CELL_SOC_MAX: i32 = 90;
 const CELL_TEMP_MIN: i32 = 130;
 const CELL_TEMP_MAX: i32 = 450;
