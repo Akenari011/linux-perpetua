@@ -78,11 +78,13 @@ const REG_TDIE_ADC_L: u8 = 0x38;
 /// OVPGATE control: bit 6 is the manual enable, bit 5 enables the gate.
 const REG_OVPGATE_CTRL: u8 = 0x40;
 
-/// Fault status registers sampled once at the end of probe.
+/// Fault status registers.
 const REG_FAULT_15: u8 = 0x15;
 const REG_FAULT_17: u8 = 0x17;
 const REG_FAULT_18: u8 = 0x18;
 const REG_FAULT_19: u8 = 0x19;
+const REG_FAULT_1A: u8 = 0x1a;
+const REG_FAULT_1B: u8 = 0x1b;
 
 /// Charge enable bit of `REG_CHARGE_CTRL` (bit 4).
 const CHARGE_ENABLE: u8 = 0x10;
@@ -94,6 +96,11 @@ const ADC_ENABLE: u8 = 0x80;
 const OVPGATE_MANUAL_EN: u8 = 0x40;
 /// OVPGATE enable bit of `REG_OVPGATE_CTRL` (bit 5).
 const OVPGATE_EN: u8 = 0x20;
+/// BUSUCP disable bit of `REG_05` (bit 7): 1 = disable, 0 = enable.
+const BUSUCP_DISABLE: u8 = 0x80;
+/// VBUS window error flags of `REG_FAULT_17`.
+const VBUS_ERRORHI: u8 = 0x10;
+const VBUS_ERRORLO: u8 = 0x08;
 
 /// Period of the 2:1 charge pump control loop.
 const CP_POLL_INTERVAL_MS: u32 = 1000;
@@ -103,6 +110,13 @@ const CP_TELEMETRY_INTERVAL_TICKS: u32 = 5;
 const CP_ADC_SETTLE_MS: i64 = 300;
 /// Cooldown ticks after a stop before another start attempt is allowed.
 const CP_RESTART_COOLDOWN_TICKS: u32 = 5;
+/// IBUS at which BUSUCP is re-enabled after a charge pump start.
+const CP_BUSUCP_ENABLE_IBUS_MA: u32 = 600;
+/// VBUS window tuning: step, floor, attempts and settle delay.
+const CP_VBUS_TUNE_STEP_MV: u32 = 60;
+const CP_VBUS_TUNE_FLOOR_MV: u32 = 6800;
+const CP_VBUS_TUNE_ATTEMPTS: u32 = 8;
+const CP_VBUS_TUNE_SETTLE_MS: i64 = 200;
 
 /// Runtime clamp for the `target_ibus_ma` module parameter.
 const TARGET_IBUS_MIN_MA: u32 = 1500;
@@ -162,8 +176,8 @@ const SAFETY_LIMITS: [FieldUpdate; 19] = [
     field(REG_VBAT_OVP_ALARM, 0xFF, 0x4C),
     field(REG_02, 0xFF, 0xD0),
     field(REG_03, 0xFF, 0xC4),
-    // 0x05: clear bit 7.
-    field(REG_05, 0x80, 0x00),
+    // 0x05: clear bit 7 (enable BUSUCP).
+    field(REG_05, BUSUCP_DISABLE, 0x00),
     // 0x06: Bus OVP = 13000 mV -> (13000 - 7000) / 50 = 0x78.
     field(REG_BUS_OVP, 0xFF, 0x78),
     field(REG_07, 0xFF, 0xA2),
@@ -287,6 +301,51 @@ fn read_faults<Ctx: DeviceContext>(dev: &i2c::I2cClient<Ctx>) -> Result<[u8; 4]>
         dev.smbus_read_byte_data(REG_FAULT_18)?,
         dev.smbus_read_byte_data(REG_FAULT_19)?,
     ])
+}
+
+/// Log the registers and telemetry that can gate the 2:1 charge path after a
+/// `CHARGE_ENABLE` readback mismatch, so one boot log pinpoints any remaining
+/// interlock.
+fn dump_cp_diagnostics<Ctx: DeviceContext>(dev: &i2c::I2cClient<Ctx>, v_req_mv: u32, ma: u32) {
+    let regs = [
+        REG_FAULT_15,
+        REG_FAULT_17,
+        REG_FAULT_18,
+        REG_FAULT_19,
+        REG_FAULT_1A,
+        REG_FAULT_1B,
+        REG_05,
+        REG_CHARGE_CTRL,
+        REG_OVPGATE_CTRL,
+    ];
+    let mut vals = [0xffu8; 9];
+    for (val, reg) in vals.iter_mut().zip(regs) {
+        if let Ok(v) = dev.smbus_read_byte_data(reg) {
+            *val = v;
+        }
+    }
+    let telemetry = read_telemetry(dev);
+    let (vbus_mv, vbat_mv) = telemetry
+        .as_ref()
+        .map(|t| (t.vbus_mv, t.vbat_mv))
+        .unwrap_or((0, 0));
+    dev_warn!(
+        dev.as_ref(),
+        "SC8541: CP mismatch state: PPS {} mV / {} mA, VBUS={} mV, VBAT={} mV, 0x15=0x{:02x} 0x17=0x{:02x} 0x18=0x{:02x} 0x19=0x{:02x} 0x1a=0x{:02x} 0x1b=0x{:02x} 0x05=0x{:02x} 0x0f=0x{:02x} 0x40=0x{:02x}\n",
+        v_req_mv,
+        ma,
+        vbus_mv,
+        vbat_mv,
+        vals[0],
+        vals[1],
+        vals[2],
+        vals[3],
+        vals[4],
+        vals[5],
+        vals[6],
+        vals[7],
+        vals[8],
+    );
 }
 
 /// Enable the ADC for one readout, log the result and disable it again.
@@ -442,6 +501,8 @@ struct CpControl {
     started: bool,
     /// Whether the 2:1 charge pump is currently enabled.
     active: bool,
+    /// Whether BUSUCP (`REG_05` bit 7) is currently enabled.
+    busucp_enabled: bool,
     /// Last requested PPS voltage (mV).
     v_req_mv: u32,
     /// Loop tick counter used to pace telemetry logs.
@@ -458,6 +519,7 @@ impl CpControl {
             stopped: false,
             started: false,
             active: false,
+            busucp_enabled: true,
             v_req_mv: 0,
             ticks: 0,
             cooldown_ticks: 0,
@@ -546,6 +608,15 @@ fn stop_cp<Ctx: DeviceContext>(dev: &i2c::I2cClient<Ctx>, ctrl: &mut CpControl, 
             err
         );
     }
+    // 0x05 &= ~0x80: always leave BUSUCP enabled on exit.
+    if let Err(err) = clear_bits(dev, REG_05, BUSUCP_DISABLE) {
+        dev_warn!(
+            dev.as_ref(),
+            "SC8541: failed to re-enable BUSUCP: {:?}\n",
+            err
+        );
+    }
+    ctrl.busucp_enabled = true;
     // Never disable OVPGATE here: it is the input isolation switch between
     // USB-IN and the PMIH010x main charger, so closing it would cut VBUS to
     // the main charger.  The vendor `mca_strategy_quickchg` exit path leaves
@@ -600,7 +671,7 @@ fn start_cp<Ctx: DeviceContext>(
 
     // 2. Request an initial PPS voltage with 300 mV headroom above 2 * VBAT.
     let hi = adm.pps.max_mv.min(PPS_CEIL_MV);
-    let v_req = round_down_pps_step(
+    let mut v_req = round_down_pps_step(
         (2 * adm.cells.vbat_max_mv + PPS_START_OFFSET_MV).clamp(PPS_START_FLOOR_MV, hi),
     );
     let ma = adm.pps.max_ma.min(PPS_REQ_MAX_MA);
@@ -635,7 +706,7 @@ fn start_cp<Ctx: DeviceContext>(
     delay::fsleep(Delta::from_millis(CP_ADC_SETTLE_MS));
 
     // 4. Verify the pump is healthy before enabling the charge path.
-    let telemetry = match read_telemetry(dev) {
+    let mut telemetry = match read_telemetry(dev) {
         Ok(telemetry) => telemetry,
         Err(err) => {
             dev_warn!(
@@ -647,6 +718,94 @@ fn start_cp<Ctx: DeviceContext>(
             return Err("ADC read failed during start");
         }
     };
+    let mut f17 = match dev.smbus_read_byte_data(REG_FAULT_17) {
+        Ok(f17) => f17,
+        Err(err) => {
+            dev_warn!(
+                dev.as_ref(),
+                "SC8541: 0x17 read failed during start: {:?}\n",
+                err
+            );
+            stop_cp(dev, ctrl, "0x17 read failed during start");
+            return Err("0x17 read failed during start");
+        }
+    };
+
+    // 4a. Fine-tune the PPS voltage into the 2:1 VBUS window when 0x17
+    //     reports VBUS_ERRORHI (bit 4) or VBUS_ERRORLO (bit 3).
+    if f17 & (VBUS_ERRORHI | VBUS_ERRORLO) != 0 {
+        for attempt in 0..CP_VBUS_TUNE_ATTEMPTS {
+            if f17 & VBUS_ERRORHI != 0 {
+                v_req = v_req.saturating_sub(CP_VBUS_TUNE_STEP_MV);
+            } else {
+                v_req = v_req.saturating_add(CP_VBUS_TUNE_STEP_MV);
+            }
+            v_req = round_down_pps_step(v_req.clamp(CP_VBUS_TUNE_FLOOR_MV, hi));
+            if let Err(err) = pps_select(v_req, ma) {
+                dev_warn!(
+                    dev.as_ref(),
+                    "SC8541: PPS select during VBUS window tuning ({} mV / {} mA) failed: {:?}\n",
+                    v_req,
+                    ma,
+                    err
+                );
+                stop_cp(dev, ctrl, "PPS select during VBUS window tuning failed");
+                return Err("PPS select during VBUS window tuning failed");
+            }
+            delay::fsleep(Delta::from_millis(CP_VBUS_TUNE_SETTLE_MS));
+            telemetry = match read_telemetry(dev) {
+                Ok(telemetry) => telemetry,
+                Err(err) => {
+                    dev_warn!(
+                        dev.as_ref(),
+                        "SC8541: ADC read failed during VBUS window tuning: {:?}\n",
+                        err
+                    );
+                    stop_cp(dev, ctrl, "ADC read failed during VBUS window tuning");
+                    return Err("ADC read failed during VBUS window tuning");
+                }
+            };
+            f17 = match dev.smbus_read_byte_data(REG_FAULT_17) {
+                Ok(f17) => f17,
+                Err(err) => {
+                    dev_warn!(
+                        dev.as_ref(),
+                        "SC8541: 0x17 read failed during VBUS window tuning: {:?}\n",
+                        err
+                    );
+                    stop_cp(dev, ctrl, "0x17 read failed during VBUS window tuning");
+                    return Err("0x17 read failed during VBUS window tuning");
+                }
+            };
+            dev_info!(
+                dev.as_ref(),
+                "SC8541: VBUS window tune {}/{}: PPS {} mV, VBUS={} mV, VBAT={} mV, 0x17=0x{:02x}\n",
+                attempt + 1,
+                CP_VBUS_TUNE_ATTEMPTS,
+                v_req,
+                telemetry.vbus_mv,
+                telemetry.vbat_mv,
+                f17
+            );
+            if f17 & (VBUS_ERRORHI | VBUS_ERRORLO) == 0 {
+                break;
+            }
+        }
+        if f17 & (VBUS_ERRORHI | VBUS_ERRORLO) != 0 {
+            dev_warn!(
+                dev.as_ref(),
+                "SC8541: VBUS window tuning failed after {} attempts: PPS {} mV, VBUS={} mV, VBAT={} mV, 0x17=0x{:02x}\n",
+                CP_VBUS_TUNE_ATTEMPTS,
+                v_req,
+                telemetry.vbus_mv,
+                telemetry.vbat_mv,
+                f17
+            );
+            stop_cp(dev, ctrl, "VBUS window tuning failed");
+            return Err("VBUS window tuning failed");
+        }
+    }
+
     let faults = match read_faults(dev) {
         Ok(faults) => faults,
         Err(err) => {
@@ -662,7 +821,8 @@ fn start_cp<Ctx: DeviceContext>(
     if (faults[2] | faults[3]) != 0 {
         dev_warn!(
             dev.as_ref(),
-            "SC8541: fault after OVPGATE enable: 0x18=0x{:02x} 0x19=0x{:02x}\n",
+            "SC8541: fault after OVPGATE enable: 0x17=0x{:02x} 0x18=0x{:02x} 0x19=0x{:02x}\n",
+            faults[1],
             faults[2],
             faults[3]
         );
@@ -688,7 +848,21 @@ fn start_cp<Ctx: DeviceContext>(
         return Err("VBUS out of range before charge enable");
     }
 
-    // 5. Enable the 2:1 charge path and verify bit 4 readback.
+    // 5. Temporarily disable BUSUCP (0x05 bit 7 = 1) so the zero-current
+    //    start-up transient cannot trip the under-current protection and
+    //    clear CHARGE_ENABLE.  active_tick() re-enables it once IBUS >= 600 mA.
+    if let Err(err) = set_bits(dev, REG_05, BUSUCP_DISABLE) {
+        dev_warn!(
+            dev.as_ref(),
+            "SC8541: failed to disable BUSUCP: {:?}\n",
+            err
+        );
+        stop_cp(dev, ctrl, "BUSUCP disable failed");
+        return Err("BUSUCP disable failed");
+    }
+    ctrl.busucp_enabled = false;
+
+    // 6. Enable the 2:1 charge path and verify bit 4 readback.
     if let Err(err) = set_bits(dev, REG_CHARGE_CTRL, CHARGE_ENABLE) {
         dev_warn!(
             dev.as_ref(),
@@ -716,6 +890,7 @@ fn start_cp<Ctx: DeviceContext>(
             "SC8541: charge enable readback mismatch: 0x0F=0x{:02x}\n",
             value
         );
+        dump_cp_diagnostics(dev, v_req, ma);
         stop_cp(dev, ctrl, "charge enable readback mismatch");
         return Err("charge enable readback mismatch");
     }
@@ -797,6 +972,19 @@ fn active_tick<Ctx: DeviceContext>(
     }
     if telemetry.vbus_mv < CP_VBUS_MIN_MV || telemetry.vbus_mv > CP_VBUS_MAX_MV {
         return Err("VBUS out of 6500..11500 mV");
+    }
+
+    // Re-enable BUSUCP once the pump draws enough current that the
+    // under-current protection cannot trip on a zero-current start-up.
+    if !ctrl.busucp_enabled && telemetry.ibus_ma >= CP_BUSUCP_ENABLE_IBUS_MA {
+        clear_bits(dev, REG_05, BUSUCP_DISABLE).map_err(|_| "failed to re-enable BUSUCP")?;
+        ctrl.busucp_enabled = true;
+        dev_info!(
+            dev.as_ref(),
+            "SC8541: BUSUCP re-enabled: IBUS={} mA >= {} mA\n",
+            telemetry.ibus_ma,
+            CP_BUSUCP_ENABLE_IBUS_MA
+        );
     }
 
     let target_param = module_parameters::target_ibus_ma
