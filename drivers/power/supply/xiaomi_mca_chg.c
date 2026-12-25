@@ -1347,7 +1347,14 @@ static int xiamca_probe(struct auxiliary_device *auxdev,
 	INIT_WORK(&ctx->event_work, xiamca_event_work);
 	auxiliary_set_drvdata(auxdev, ctx);
 
+	static char *xiamca_supplied_to[] = {
+		"bq27z561-0",
+		"bq27z561-1",
+	};
+
 	psy_cfg.drv_data = ctx;
+	psy_cfg.supplied_to = xiamca_supplied_to;
+	psy_cfg.num_supplicants = ARRAY_SIZE(xiamca_supplied_to);
 	ctx->psy = devm_power_supply_register(dev, &xiamca_psy_desc, &psy_cfg);
 	if (IS_ERR(ctx->psy))
 		return dev_err_probe(dev, PTR_ERR(ctx->psy),
