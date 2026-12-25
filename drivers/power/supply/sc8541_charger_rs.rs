@@ -134,8 +134,8 @@ const CP_VBUS_TUNE_FLOOR_MV: u32 = 6800;
 const CP_VBUS_TUNE_ATTEMPTS: u32 = 10;
 const CP_VBUS_TUNE_SETTLE_MS: i64 = 200;
 /// Target VBUS window above twice the pump VBAT reading.
-const CP_VBUS_WINDOW_LOW_MV: u32 = 100;
-const CP_VBUS_WINDOW_HIGH_MV: u32 = 420;
+const CP_VBUS_WINDOW_LOW_MV: u32 = 120;
+const CP_VBUS_WINDOW_HIGH_MV: u32 = 280;
 
 /// Runtime clamp for the `target_ibus_ma` module parameter.
 const TARGET_IBUS_MIN_MA: u32 = 1500;
@@ -395,15 +395,17 @@ fn dump_cp_diagnostics<Ctx: DeviceContext>(dev: &i2c::I2cClient<Ctx>, v_req_mv: 
             *slot = v;
         }
     }
+    let r1d = dev.smbus_read_byte_data(REG_FAULT_1D).unwrap_or(0xff);
+    let r1e = dev.smbus_read_byte_data(REG_FAULT_1E).unwrap_or(0xff);
     let r23 = dev.smbus_read_byte_data(REG_ADC_CTRL).unwrap_or(0xff);
     let r24 = dev.smbus_read_byte_data(REG_24).unwrap_or(0xff);
     let r41 = dev.smbus_read_byte_data(REG_41).unwrap_or(0xff);
     dev_warn!(
         dev.as_ref(),
-        "SC8541: regs 00..12: {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} | 23={:02x} 24={:02x} 41={:02x}\n",
+        "SC8541: regs 00..12: {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} | 1d={:02x} 1e={:02x} 23={:02x} 24={:02x} 41={:02x}\n",
         low[0], low[1], low[2], low[3], low[4], low[5], low[6], low[7], low[8], low[9],
         low[10], low[11], low[12], low[13], low[14], low[15], low[16], low[17], low[18],
-        r23, r24, r41,
+        r1d, r1e, r23, r24, r41,
     );
 }
 
