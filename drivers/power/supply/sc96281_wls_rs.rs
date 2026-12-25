@@ -722,12 +722,10 @@ fn active_tick<Ctx: DeviceContext>(
             "SC96281: RTX_INT_GET_RX: TX FOD enabled, power transfer started\n",
         );
     }
-    if ints & WLS_INT_PING != 0 {
+    if ints & WLS_INT_PING != 0 && ctrl.deadline.is_none() && ctrl.phase == Phase::WaitPing {
         dev_info!(dev.as_ref(), "SC96281: RTX_INT_PING\n");
-        if ctrl.phase == Phase::WaitPing {
-            ctrl.deadline = Some(Instant::now() + Delta::from_millis(TRANSFER_TIMEOUT_MS));
-            ctrl.deadline_reason = "transfer timeout";
-        }
+        ctrl.deadline = Some(Instant::now() + Delta::from_millis(TRANSFER_TIMEOUT_MS));
+        ctrl.deadline_reason = "transfer timeout";
     }
     if ints & WLS_INT_CEP_TIMEOUT != 0 {
         dev_info!(dev.as_ref(), "SC96281: RTX_INT_CEP_TIMEOUT\n");
@@ -744,19 +742,25 @@ fn active_tick<Ctx: DeviceContext>(
     if ints & WLS_INT_EPT_PKT != 0 {
         dev_info!(dev.as_ref(), "SC96281: RTX_INT_EPT_PKT\n");
     }
-    if ints & WLS_INT_ERR_CODE != 0 {
-        dev_info!(dev.as_ref(), "SC96281: RTX_INT_ERR_CODE\n");
-    }
-
     let err = read_u8(dev, WLS_REG_ERR_CODE).map_err(|_| "err code read failed")?;
+    let prev_err = ctrl.err_code;
     ctrl.err_code = err;
-    if err != 0 {
+    // Hardware/thermal/FOD protection faults are 0x01..=0x0b (OVP/OCP/LVP/OTP/FOD).
+    // Codes >= 0x0c (e.g. 0x12 SS_TIMEOUT) are normal Qi ping/negotiation timeouts.
+    if (0x01..=0x0b).contains(&err) {
         dev_warn!(
             dev.as_ref(),
-            "SC96281: TX protection error code 0x{:02x}\n",
+            "SC96281: TX hardware protection fault 0x{:02x}\n",
             err,
         );
         return Err("tx protection error");
+    }
+    if (ints & WLS_INT_ERR_CODE != 0) && err != 0 && err != prev_err {
+        dev_info!(
+            dev.as_ref(),
+            "SC96281: TX protocol status code 0x{:02x} (continuing ping)\n",
+            err,
+        );
     }
 
     let vout = read_u16(dev, WLS_REG_VOUT).map_err(|_| "vout read failed")?;
