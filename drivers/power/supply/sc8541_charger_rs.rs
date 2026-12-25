@@ -13,9 +13,10 @@
 //! When loaded with `enable_cp=1`, the master pump (`0x6a`) additionally arms a
 //! one-second delayed work loop implementing a conservative 2:1 charge pump
 //! PPS fast-charge loop on top of the coordination helpers exported by
-//! `xiaomi_mca_chg`.  The slave pump (`0x6c`) keeps the probe-only safety
-//! initialisation.  With the default `enable_cp=0` the driver only probes and
-//! never enables direct charging.
+//! `xiaomi_mca_chg`.  When `enable_dual=1` (the default) and the slave pump
+//! (`0x6c`) is registered, the loop brings the slave online in parallel for
+//! higher PPS power.  With the default `enable_cp=0` the driver only probes
+//! and never enables direct charging.
 
 use kernel::{
     bindings,
@@ -32,6 +33,8 @@ use kernel::{
 const REG_DEVICE_ID: u8 = 0x22;
 /// Expected device identification value.
 const SC8541_DEVICE_ID: u8 = 0x41;
+/// I2C address of the secondary (slave) charge pump.
+const SLAVE_PUMP_ADDR: u16 = 0x6c;
 
 /// Register addresses used by the driver.
 ///
@@ -135,8 +138,16 @@ const CP_ADC_SETTLE_MS: i64 = 300;
 const CP_OPEN_PATH_SETTLE_MS: i64 = 100;
 /// Cooldown ticks after a stop before another start attempt is allowed.
 const CP_RESTART_COOLDOWN_TICKS: u32 = 5;
+/// Cooldown ticks after a failed slave start before retrying.
+const CP_SLAVE_RETRY_COOLDOWN_TICKS: u32 = 5;
 /// IBUS at which BUSUCP is re-enabled after a charge pump start.
 const CP_BUSUCP_ENABLE_IBUS_MA: u32 = 600;
+/// Minimum target IBUS (mA) above which the slave pump is brought online.
+const CP_DUAL_MIN_TARGET_MA: u32 = 2500;
+/// Minimum master IBUS (mA) required before closing the slave charge path.
+const CP_DUAL_MASTER_MIN_IBUS_MA: u32 = 1200;
+/// Delay after setting CHARGE_ENABLE on the slave before reading back 0x0F/0x17.
+const CP_SLAVE_ENABLE_WAIT_MS: i64 = 150;
 /// Initial PPS current requested while the main buck is held (the vendor
 /// `mca_quick_charge_open_path` requests 2000 mA before closing the path).
 const CP_OPEN_PATH_CURRENT_MA: u32 = 2000;
@@ -157,26 +168,31 @@ const CP_VBUS_WINDOW_HIGH_MV: u32 = 280;
 
 /// Runtime clamp for the `target_ibus_ma` module parameter.
 const TARGET_IBUS_MIN_MA: u32 = 1500;
-const TARGET_IBUS_MAX_MA: u32 = 4500;
+const TARGET_IBUS_MAX_MA: u32 = 5000;
 /// Maximum PPS current requested from the adapter once the charge path is
-/// closed (single pump hardware OCP is 4000 mA).
-const PPS_REQ_MAX_MA: u32 = 3500;
+/// closed (single pump hardware OCP is 4000 mA; dual parallel pumps share load).
+const PPS_REQ_SINGLE_MAX_MA: u32 = 3500;
+const PPS_REQ_DUAL_MAX_MA: u32 = 5000;
 /// PPS capability and voltage limits.
 const PPS_MIN_VOLTAGE_MV: u32 = 9000;
 const PPS_MIN_CURRENT_MA: u32 = 2000;
 const PPS_LOOP_FLOOR_MV: u32 = 7000;
-const PPS_CEIL_MV: u32 = 10200;
+const PPS_CEIL_MV: u32 = 10600;
 const PPS_STEP_MV: u32 = 20;
 /// Initial PPS voltage headroom above twice the pump VBAT reading.
 const PPS_START_OFFSET_MV: u32 = 200;
-/// Closed-loop PPS voltage step.
+/// Closed-loop PPS voltage steps and current-error threshold for ramping.
 const PPS_LOOP_STEP_MV: u32 = 40;
+const PPS_LOOP_FAST_STEP_MV: u32 = 60;
+const PPS_LOOP_FAST_ERR_MA: u32 = 800;
 
 /// Cell voltage, state of charge and temperature limits (temperatures are in 0.1 C).
 const CELL_VBAT_MIN_MV: u32 = 3300;
-const CELL_VBAT_MAX_MV: u32 = 4380;
-const CELL_VBAT_STOP_MV: u32 = 4400;
-const CELL_SOC_MAX: i32 = 85;
+const CELL_VBAT_CV_HOLD_MV: u32 = 4420;
+const CELL_VBAT_CV_TAPER_MV: u32 = 4450;
+const CELL_VBAT_MAX_MV: u32 = 4460;
+const CELL_VBAT_STOP_MV: u32 = 4490;
+const CELL_SOC_MAX: i32 = 90;
 const CELL_TEMP_MIN: i32 = 130;
 const CELL_TEMP_MAX: i32 = 450;
 
@@ -487,10 +503,39 @@ fn quiesce<Ctx: DeviceContext>(dev: &i2c::I2cClient<Ctx>) {
             err
         );
     }
+    // 0x05 &= ~0x80: always leave BUSUCP enabled.
+    if let Err(err) = clear_bits(dev, REG_05, BUSUCP_DISABLE) {
+        dev_warn!(
+            dev.as_ref(),
+            "SC8541: failed to re-enable BUSUCP: {:?}\n",
+            err
+        );
+    }
     // 0x23 &= ~0x80: clear the ADC enable bit.
     if let Err(err) = clear_bits(dev, REG_ADC_CTRL, ADC_ENABLE) {
         dev_warn!(dev.as_ref(), "SC8541: failed to disable ADC: {:?}\n", err);
     }
+}
+
+kernel::sync::global_lock! {
+    // SAFETY: Initialized once in `Sc8541Module::init` before registering the I2C driver.
+    unsafe(uninit) static SLAVE_PUMP: Mutex<Option<ARef<i2c::I2cClient>>> = None;
+}
+
+fn register_slave(client: ARef<i2c::I2cClient>) {
+    let mut slot = SLAVE_PUMP.lock();
+    *slot = Some(client);
+}
+
+fn unregister_slave(addr: u16) {
+    let mut slot = SLAVE_PUMP.lock();
+    if matches!(slot.as_ref(), Some(client) if client.addr() == addr) {
+        *slot = None;
+    }
+}
+
+fn get_slave() -> Option<ARef<i2c::I2cClient>> {
+    SLAVE_PUMP.lock().as_ref().cloned()
 }
 
 // Coordination helpers exported by `xiaomi_mca_chg` (EXPORT_SYMBOL_GPL).
@@ -602,6 +647,12 @@ struct CpControl {
     active: bool,
     /// Whether BUSUCP (`REG_05` bit 7) is currently enabled.
     busucp_enabled: bool,
+    /// Whether the secondary (slave) pump is currently enabled in parallel.
+    slave_active: bool,
+    /// Whether BUSUCP (`REG_05` bit 7) is currently enabled on the slave pump.
+    slave_busucp_enabled: bool,
+    /// Remaining ticks before another slave start attempt is allowed.
+    slave_cooldown_ticks: u32,
     /// Last requested PPS voltage (mV).
     v_req_mv: u32,
     /// Loop tick counter used to pace telemetry logs.
@@ -619,6 +670,9 @@ impl CpControl {
             started: false,
             active: false,
             busucp_enabled: true,
+            slave_active: false,
+            slave_busucp_enabled: true,
+            slave_cooldown_ticks: 0,
             v_req_mv: 0,
             ticks: 0,
             cooldown_ticks: 0,
@@ -676,10 +730,10 @@ fn check_admission() -> Result<Admission, &'static str> {
         return Err("vbat_min < 3300 mV");
     }
     if cells.vbat_max_mv > CELL_VBAT_MAX_MV {
-        return Err("vbat_max > 4380 mV");
+        return Err("vbat_max > 4460 mV");
     }
     if cells.soc_max >= CELL_SOC_MAX {
-        return Err("soc_max >= 85%");
+        return Err("soc_max >= 90%");
     }
 
     if pps.t_min < CELL_TEMP_MIN {
@@ -697,8 +751,195 @@ fn round_down_pps_step(mv: u32) -> u32 {
     mv - mv % PPS_STEP_MV
 }
 
+/// Clear any latched interrupt flags (0x1A..0x1E, read-to-clear).
+fn clear_latched_flags<Ctx: DeviceContext>(dev: &i2c::I2cClient<Ctx>) {
+    for _ in 0..2 {
+        for reg in [
+            REG_FAULT_1A,
+            REG_FAULT_1B,
+            REG_1C,
+            REG_FAULT_1D,
+            REG_FAULT_1E,
+        ] {
+            let _ = dev.smbus_read_byte_data(reg);
+        }
+    }
+}
+
+/// Safely disable the slave charge pump without touching OVPGATE.
+fn disable_slave<Ctx: DeviceContext>(
+    master: &i2c::I2cClient<Ctx>,
+    slave: &i2c::I2cClient,
+    ctrl: &mut CpControl,
+    reason: &str,
+) {
+    // 0x0F &= ~0x10: disable the slave charge path first.
+    if let Err(err) = clear_bits(slave, REG_CHARGE_CTRL, CHARGE_ENABLE) {
+        dev_warn!(
+            master.as_ref(),
+            "SC8541: slave 0x{:02x}: failed to disable charge: {:?}\n",
+            slave.addr(),
+            err
+        );
+    }
+    // 0x05 &= ~0x80: restore BUSUCP on exit.
+    if let Err(err) = clear_bits(slave, REG_05, BUSUCP_DISABLE) {
+        dev_warn!(
+            master.as_ref(),
+            "SC8541: slave 0x{:02x}: failed to re-enable BUSUCP: {:?}\n",
+            slave.addr(),
+            err
+        );
+    }
+    ctrl.slave_busucp_enabled = true;
+    // Never disable OVPGATE on the slave either.
+    // 0x23 &= ~0x80: disable the slave ADC.
+    if let Err(err) = clear_bits(slave, REG_ADC_CTRL, ADC_ENABLE) {
+        dev_warn!(
+            master.as_ref(),
+            "SC8541: slave 0x{:02x}: failed to disable ADC: {:?}\n",
+            slave.addr(),
+            err
+        );
+    }
+
+    let was_active = ctrl.slave_active;
+    ctrl.slave_active = false;
+    if was_active {
+        dev_warn!(
+            master.as_ref(),
+            "SC8541: slave 0x{:02x} stopped: {}\n",
+            slave.addr(),
+            reason
+        );
+    }
+}
+
+/// Smoothly bring the slave pump online in parallel with the active master.
+fn try_enable_slave<Ctx: DeviceContext>(
+    master: &i2c::I2cClient<Ctx>,
+    slave: &i2c::I2cClient,
+    ctrl: &mut CpControl,
+) {
+    let fail = |ctrl: &mut CpControl, msg: &str| {
+        disable_slave(master, slave, ctrl, msg);
+        ctrl.slave_cooldown_ticks = CP_SLAVE_RETRY_COOLDOWN_TICKS;
+        dev_warn!(
+            master.as_ref(),
+            "SC8541: slave 0x{:02x} enable failed (continuing single-pump): {}\n",
+            slave.addr(),
+            msg
+        );
+    };
+
+    if let Err(err) = set_ovpgate(slave, true) {
+        dev_warn!(
+            master.as_ref(),
+            "SC8541: slave 0x{:02x}: OVPGATE enable failed: {:?}\n",
+            slave.addr(),
+            err
+        );
+        fail(ctrl, "OVPGATE enable failed");
+        return;
+    }
+    if let Err(err) = set_bits(slave, REG_ADC_CTRL, ADC_ENABLE) {
+        dev_warn!(
+            master.as_ref(),
+            "SC8541: slave 0x{:02x}: ADC enable failed: {:?}\n",
+            slave.addr(),
+            err
+        );
+        fail(ctrl, "ADC enable failed");
+        return;
+    }
+    if let Err(err) = set_bits(slave, REG_05, BUSUCP_DISABLE) {
+        dev_warn!(
+            master.as_ref(),
+            "SC8541: slave 0x{:02x}: BUSUCP disable failed: {:?}\n",
+            slave.addr(),
+            err
+        );
+        fail(ctrl, "BUSUCP disable failed");
+        return;
+    }
+    ctrl.slave_busucp_enabled = false;
+
+    clear_latched_flags(slave);
+
+    if let Err(err) = set_bits(slave, REG_CHARGE_CTRL, CHARGE_ENABLE) {
+        dev_warn!(
+            master.as_ref(),
+            "SC8541: slave 0x{:02x}: CHARGE_ENABLE failed: {:?}\n",
+            slave.addr(),
+            err
+        );
+        fail(ctrl, "CHARGE_ENABLE failed");
+        return;
+    }
+    delay::fsleep(Delta::from_millis(CP_SLAVE_ENABLE_WAIT_MS));
+
+    let r0f = match slave.smbus_read_byte_data(REG_CHARGE_CTRL) {
+        Ok(v) => v,
+        Err(err) => {
+            dev_warn!(
+                master.as_ref(),
+                "SC8541: slave 0x{:02x}: 0x0f readback failed: {:?}\n",
+                slave.addr(),
+                err
+            );
+            fail(ctrl, "0x0f readback failed");
+            return;
+        }
+    };
+    let r17 = match slave.smbus_read_byte_data(REG_FAULT_17) {
+        Ok(v) => v,
+        Err(err) => {
+            dev_warn!(
+                master.as_ref(),
+                "SC8541: slave 0x{:02x}: 0x17 readback failed: {:?}\n",
+                slave.addr(),
+                err
+            );
+            fail(ctrl, "0x17 readback failed");
+            return;
+        }
+    };
+
+    if r0f & CHARGE_ENABLE != 0 {
+        ctrl.slave_active = true;
+        ctrl.slave_busucp_enabled = false;
+        ctrl.slave_cooldown_ticks = 0;
+        dev_info!(
+            master.as_ref(),
+            "SC8541: slave 0x{:02x} joined dual 2:1 mode: 0x0f=0x{:02x} 0x17=0x{:02x}\n",
+            slave.addr(),
+            r0f,
+            r17
+        );
+    } else {
+        dev_warn!(
+            master.as_ref(),
+            "SC8541: slave 0x{:02x} enable rejected: 0x0f=0x{:02x} 0x17=0x{:02x}\n",
+            slave.addr(),
+            r0f,
+            r17
+        );
+        fail(ctrl, "CHARGE_ENABLE readback clear");
+    }
+}
+
 /// Stop the 2:1 charge pump and return the main charger to `xiaomi_mca_chg`.
 fn stop_cp<Ctx: DeviceContext>(dev: &i2c::I2cClient<Ctx>, ctrl: &mut CpControl, reason: &str) {
+    // Always disable the slave pump before the master pump.
+    if ctrl.slave_active {
+        if let Some(slave) = get_slave() {
+            disable_slave(dev, &slave, ctrl, reason);
+        } else {
+            ctrl.slave_active = false;
+            ctrl.slave_busucp_enabled = true;
+        }
+    }
+
     // 0x0F &= ~0x10: disable the charge path first.
     if let Err(err) = clear_bits(dev, REG_CHARGE_CTRL, CHARGE_ENABLE) {
         dev_warn!(
@@ -735,6 +976,7 @@ fn stop_cp<Ctx: DeviceContext>(dev: &i2c::I2cClient<Ctx>, ctrl: &mut CpControl, 
 
     let was_active = ctrl.active;
     ctrl.active = false;
+    ctrl.slave_cooldown_ticks = 0;
     ctrl.v_req_mv = 0;
     ctrl.last_idle_reason = "";
     ctrl.cooldown_ticks = CP_RESTART_COOLDOWN_TICKS;
@@ -984,17 +1226,7 @@ fn start_cp<Ctx: DeviceContext>(
     // 6. Clear any latched interrupt flags (0x1A..0x1E, read-to-clear) such as
     //    VBUS_ERRORLO_FLAG (0x1C bit 3) latched while VBUS was at 5 V, matching
     //    the stock IRQ handler before enabling the 2:1 charge path.
-    for _ in 0..2 {
-        for reg in [
-            REG_FAULT_1A,
-            REG_FAULT_1B,
-            REG_1C,
-            REG_FAULT_1D,
-            REG_FAULT_1E,
-        ] {
-            let _ = dev.smbus_read_byte_data(reg);
-        }
-    }
+    clear_latched_flags(dev);
 
     // 7. Replicate vendor `mca_quick_charge_open_path`: try up to 10 rounds
     //    of setting CHARGE_ENABLE, waiting 300 ms, and reading back 0x0F and
@@ -1134,7 +1366,7 @@ fn start_cp<Ctx: DeviceContext>(
     let target_ma = module_parameters::target_ibus_ma
         .value()
         .clamp(TARGET_IBUS_MIN_MA, TARGET_IBUS_MAX_MA)
-        .min(adm.pps.max_ma.min(PPS_REQ_MAX_MA));
+        .min(adm.pps.max_ma.min(PPS_REQ_SINGLE_MAX_MA));
 
     ctrl.active = true;
     ctrl.v_req_mv = v_req;
@@ -1172,7 +1404,8 @@ fn start_cp<Ctx: DeviceContext>(
 }
 
 /// Active-state one-second control tick: verify all safety conditions and
-/// steer the PPS voltage by +/-40 mV to track the target IBUS current.
+/// steer the PPS voltage with CV-priority tapering and optional dual-pump
+/// slave sharing.
 fn active_tick<Ctx: DeviceContext>(
     dev: &i2c::I2cClient<Ctx>,
     ctrl: &mut CpControl,
@@ -1195,10 +1428,10 @@ fn active_tick<Ctx: DeviceContext>(
         .map_err(|_| "fault 0x19 read failed")?;
 
     if cells.vbat_max_mv >= CELL_VBAT_STOP_MV {
-        return Err("vbat_max >= 4400 mV");
+        return Err("vbat_max >= 4490 mV");
     }
     if cells.soc_max >= CELL_SOC_MAX {
-        return Err("soc_max >= 85%");
+        return Err("soc_max >= 90%");
     }
     if pps.t_min < CELL_TEMP_MIN {
         return Err("cell temp < 13 C");
@@ -1229,17 +1462,144 @@ fn active_tick<Ctx: DeviceContext>(
         );
     }
 
+    let enable_dual = module_parameters::enable_dual.value() != 0;
     let target_param = module_parameters::target_ibus_ma
         .value()
         .clamp(TARGET_IBUS_MIN_MA, TARGET_IBUS_MAX_MA);
-    let pps_ma = pps.max_ma.min(PPS_REQ_MAX_MA);
+    let slave_opt = get_slave();
+    let mut slave_telemetry: Option<Telemetry> = None;
+    let mut slave_f18 = 0u8;
+    let mut slave_f19 = 0u8;
+
+    if ctrl.slave_cooldown_ticks > 0 {
+        ctrl.slave_cooldown_ticks -= 1;
+    }
+
+    if ctrl.slave_active {
+        if !enable_dual {
+            if let Some(slave) = slave_opt.as_ref() {
+                disable_slave(dev, slave, ctrl, "enable_dual=0");
+            } else {
+                ctrl.slave_active = false;
+                ctrl.slave_busucp_enabled = true;
+            }
+        } else if let Some(slave) = slave_opt.as_ref() {
+            let s_res = (|| -> Result<(Telemetry, u8, u8, u8)> {
+                Ok((
+                    read_telemetry(slave)?,
+                    slave.smbus_read_byte_data(REG_FAULT_18)?,
+                    slave.smbus_read_byte_data(REG_FAULT_19)?,
+                    slave.smbus_read_byte_data(REG_CHARGE_CTRL)?,
+                ))
+            })();
+            match s_res {
+                Ok((s_tel, sf18, sf19, s0f)) => {
+                    if s_tel.tdie_c >= CP_TDIE_MAX_C {
+                        disable_slave(dev, slave, ctrl, "slave TDIE >= 90 C");
+                        ctrl.slave_cooldown_ticks = CP_SLAVE_RETRY_COOLDOWN_TICKS;
+                    } else if (sf18 | sf19) != 0 {
+                        dev_warn!(
+                            dev.as_ref(),
+                            "SC8541: slave 0x{:02x} fault: 0x18=0x{:02x} 0x19=0x{:02x}\n",
+                            slave.addr(),
+                            sf18,
+                            sf19
+                        );
+                        disable_slave(dev, slave, ctrl, "slave fault register non-zero");
+                        ctrl.slave_cooldown_ticks = CP_SLAVE_RETRY_COOLDOWN_TICKS;
+                    } else if s0f & CHARGE_ENABLE == 0 {
+                        disable_slave(dev, slave, ctrl, "slave CHARGE_ENABLE cleared");
+                        ctrl.slave_cooldown_ticks = CP_SLAVE_RETRY_COOLDOWN_TICKS;
+                    } else {
+                        if !ctrl.slave_busucp_enabled && s_tel.ibus_ma >= CP_BUSUCP_ENABLE_IBUS_MA {
+                            if clear_bits(slave, REG_05, BUSUCP_DISABLE).is_ok() {
+                                ctrl.slave_busucp_enabled = true;
+                                dev_info!(
+                                    dev.as_ref(),
+                                    "SC8541: slave 0x{:02x}: BUSUCP re-enabled: IBUS={} mA >= {} mA\n",
+                                    slave.addr(),
+                                    s_tel.ibus_ma,
+                                    CP_BUSUCP_ENABLE_IBUS_MA
+                                );
+                            }
+                        }
+                        slave_f18 = sf18;
+                        slave_f19 = sf19;
+                        slave_telemetry = Some(s_tel);
+                    }
+                }
+                Err(err) => {
+                    dev_warn!(
+                        dev.as_ref(),
+                        "SC8541: slave 0x{:02x} telemetry/fault read failed: {:?}\n",
+                        slave.addr(),
+                        err
+                    );
+                    disable_slave(dev, slave, ctrl, "slave read failed");
+                    ctrl.slave_cooldown_ticks = CP_SLAVE_RETRY_COOLDOWN_TICKS;
+                }
+            }
+        } else {
+            dev_warn!(
+                dev.as_ref(),
+                "SC8541: slave disappeared, falling back to single-pump\n"
+            );
+            ctrl.slave_active = false;
+            ctrl.slave_busucp_enabled = true;
+        }
+    } else if enable_dual
+        && ctrl.slave_cooldown_ticks == 0
+        && cells.vbat_max_mv < CELL_VBAT_CV_HOLD_MV
+        && telemetry.ibus_ma >= CP_DUAL_MASTER_MIN_IBUS_MA
+    {
+        let single_target = target_param.min(pps.max_ma.min(PPS_REQ_SINGLE_MAX_MA));
+        if single_target > CP_DUAL_MIN_TARGET_MA {
+            if let Some(slave) = slave_opt.as_ref() {
+                try_enable_slave(dev, slave, ctrl);
+                if ctrl.slave_active {
+                    if let Ok(s_tel) = read_telemetry(slave) {
+                        slave_telemetry = Some(s_tel);
+                    }
+                }
+            }
+        }
+    }
+
+    let pps_ma = if ctrl.slave_active {
+        pps.max_ma.min(PPS_REQ_DUAL_MAX_MA)
+    } else {
+        pps.max_ma.min(PPS_REQ_SINGLE_MAX_MA)
+    };
     let target_ma = target_param.min(pps_ma);
+    let slave_ibus_ma = slave_telemetry.as_ref().map(|t| t.ibus_ma).unwrap_or(0);
+    let slave_tdie_c = slave_telemetry.as_ref().map(|t| t.tdie_c).unwrap_or(0);
+    let total_ibus =
+        telemetry
+            .ibus_ma
+            .saturating_add(if ctrl.slave_active { slave_ibus_ma } else { 0 });
 
     let mut v_req = ctrl.v_req_mv;
-    if telemetry.ibus_ma < target_ma {
-        v_req = v_req.saturating_add(PPS_LOOP_STEP_MV);
-    } else if telemetry.ibus_ma > target_ma {
+    // CV priority over CC for silicon-carbon cells.
+    if cells.vbat_max_mv >= CELL_VBAT_CV_TAPER_MV {
         v_req = v_req.saturating_sub(PPS_LOOP_STEP_MV);
+    } else if cells.vbat_max_mv >= CELL_VBAT_CV_HOLD_MV {
+        if total_ibus > target_ma {
+            v_req = v_req.saturating_sub(PPS_LOOP_STEP_MV);
+        }
+    } else if total_ibus < target_ma {
+        let step = if target_ma - total_ibus > PPS_LOOP_FAST_ERR_MA {
+            PPS_LOOP_FAST_STEP_MV
+        } else {
+            PPS_LOOP_STEP_MV
+        };
+        v_req = v_req.saturating_add(step);
+    } else if total_ibus > target_ma {
+        let step = if total_ibus - target_ma > PPS_LOOP_FAST_ERR_MA {
+            PPS_LOOP_FAST_STEP_MV
+        } else {
+            PPS_LOOP_STEP_MV
+        };
+        v_req = v_req.saturating_sub(step);
     }
 
     let pps_hi = pps.max_mv.min(PPS_CEIL_MV);
@@ -1251,7 +1611,7 @@ fn active_tick<Ctx: DeviceContext>(
     if ctrl.ticks % CP_TELEMETRY_INTERVAL_TICKS == 0 {
         dev_info!(
             dev.as_ref(),
-            "SC8541: CP telemetry: PPS {} mV / {} mA (range {}..{} mV, max {} mA), VBUS={} mV (ADSP {} uV), IBUS={} mA (target {}), VBAT(adc)={} mV, IBAT={} mA, TDIE={} C, cells {}..{} mV, SOC={}%, temp {}..{} (0.1C), faults 0x18=0x{:02x} 0x19=0x{:02x}\n",
+            "SC8541: CP telemetry: PPS {} mV / {} mA (range {}..{} mV, max {} mA), VBUS={} mV (ADSP {} uV), IBUS={} mA (M={} + S={}, target {}, dual={}), VBAT(adc)={} mV, IBAT={} mA, M_TDIE={} C / S_TDIE={} C, cells {}..{} mV, SOC={}%, temp {}..{} (0.1C), faults M 0x18=0x{:02x} 0x19=0x{:02x} S 0x18=0x{:02x} 0x19=0x{:02x}\n",
             v_req,
             pps_ma,
             pps.min_mv,
@@ -1259,11 +1619,15 @@ fn active_tick<Ctx: DeviceContext>(
             pps.max_ma,
             telemetry.vbus_mv,
             pps.vbus_uv,
+            total_ibus,
             telemetry.ibus_ma,
+            if ctrl.slave_active { slave_ibus_ma } else { 0 },
             target_ma,
+            ctrl.slave_active,
             telemetry.vbat_mv,
             telemetry.ibat_ma,
             telemetry.tdie_c,
+            slave_tdie_c,
             cells.vbat_min_mv,
             cells.vbat_max_mv,
             cells.soc_max,
@@ -1271,6 +1635,8 @@ fn active_tick<Ctx: DeviceContext>(
             pps.t_max,
             f18,
             f19,
+            slave_f18,
+            slave_f19,
         );
     }
 
@@ -1364,6 +1730,9 @@ fn cp_teardown<'bound>(
 
     let mut ctrl = data.control.lock();
     ctrl.started = false;
+    if idev.addr() == SLAVE_PUMP_ADDR && idev.addr() != module_parameters::cp_addr.value() {
+        unregister_slave(idev.addr());
+    }
     if ctrl.active {
         stop_cp(idev, &mut ctrl, reason);
     } else {
@@ -1411,12 +1780,21 @@ impl i2c::Driver for Sc8541Charger {
 
         let selected_addr = module_parameters::cp_addr.value();
         let is_master = idev.addr() == selected_addr;
+        let is_slave = idev.addr() == SLAVE_PUMP_ADDR && !is_master;
         let arm_loop = is_master && module_parameters::enable_cp.value() != 0;
         let target_ma = module_parameters::target_ibus_ma
             .value()
             .clamp(TARGET_IBUS_MIN_MA, TARGET_IBUS_MAX_MA);
 
         let client: ARef<i2c::I2cClient> = idev.into();
+        if is_slave {
+            register_slave(client.clone());
+            dev_info!(
+                dev,
+                "SC8541 at 0x{:02x}: registered as slave pump for dual 2:1 mode\n",
+                idev.addr(),
+            );
+        }
         let data = Arc::pin_init::<Error>(
             try_pin_init!(Sc8541Data {
                 idev: client,
@@ -1436,8 +1814,9 @@ impl i2c::Driver for Sc8541Charger {
             }
             dev_info!(
                 dev,
-                "SC8541 at 0x{:02x}: 2:1 charge pump loop armed (enable_cp=1, target_ibus_ma={} mA)\n",
+                "SC8541 at 0x{:02x}: 2:1 charge pump loop armed (enable_cp=1, enable_dual={}, target_ibus_ma={} mA)\n",
                 idev.addr(),
+                module_parameters::enable_dual.value(),
                 target_ma,
             );
         } else if is_master {
@@ -1460,8 +1839,29 @@ impl i2c::Driver for Sc8541Charger {
     }
 }
 
-kernel::module_i2c_driver! {
-    type: Sc8541Charger,
+#[pin_data]
+struct Sc8541Module {
+    #[pin]
+    _driver: kernel::driver::Registration<i2c::Adapter<Sc8541Charger>>,
+}
+
+impl kernel::InPlaceModule for Sc8541Module {
+    fn init(module: &'static ThisModule) -> impl PinInit<Self, Error> {
+        // SAFETY: The module initializer runs exactly once before the I2C driver
+        // is registered, so `SLAVE_PUMP` cannot be accessed beforehand.
+        unsafe { SLAVE_PUMP.init() };
+
+        try_pin_init!(Self {
+            _driver <- kernel::driver::Registration::new(
+                <Self as kernel::ModuleMetadata>::NAME,
+                module,
+            ),
+        })
+    }
+}
+
+kernel::prelude::module! {
+    type: Sc8541Module,
     name: "sc8541_charger_rs",
     authors: ["bixi mainline"],
     description: "Southchip SC8541 charge pump driver (Rust)",
@@ -1471,9 +1871,13 @@ kernel::module_i2c_driver! {
             default: 0,
             description: "Enable the 2:1 charge pump PPS fast-charge loop on the master pump (0 = probe only, 1 = enable)",
         },
+        enable_dual: u8 {
+            default: 1,
+            description: "Enable dual-pump parallel operation with slave 0x6c (0 = single pump, 1 = dual pump)",
+        },
         target_ibus_ma: u32 {
-            default: 2500,
-            description: "Target pump input current in mA for the closed loop (clamped to 1500..4500)",
+            default: 4500,
+            description: "Target pump input current in mA for the closed loop (clamped to 1500..5000)",
         },
         cp_addr: u16 {
             default: 0x6a,
