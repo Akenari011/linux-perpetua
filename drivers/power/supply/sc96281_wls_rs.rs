@@ -1217,35 +1217,28 @@ impl i2c::Driver for Sc96281Wls {
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
         let dev = idev.as_ref();
 
-        let chip_id = match read_u32(idev, WLS_REG_CHIP_ID) {
-            Ok(v) => v,
-            Err(err) => {
-                dev_err!(
+        match read_u32(idev, WLS_REG_CHIP_ID) {
+            Ok(chip_id) => {
+                let fw = read_u32(idev, WLS_REG_FW_VERSION).unwrap_or(0);
+                dev_info!(
                     dev,
-                    "SC96281 at 0x{:02x}: chip id read failed: {:?}\n",
+                    "SC96281 at 0x{:02x}: chip_id=0x{:08x} fw boot=0x{:02x} rx=0x{:02x} tx=0x{:02x}\n",
                     idev.addr(),
-                    err,
+                    chip_id,
+                    (fw >> 16) & 0xff,
+                    (fw >> 8) & 0xff,
+                    fw & 0xff,
                 );
-                return Err(ENODEV);
             }
-        };
-        let fw = read_u32(idev, WLS_REG_FW_VERSION).unwrap_or(0);
-        dev_info!(
-            dev,
-            "SC96281 at 0x{:02x}: chip_id=0x{:08x} fw boot=0x{:02x} rx=0x{:02x} tx=0x{:02x}\n",
-            idev.addr(),
-            chip_id,
-            (fw >> 16) & 0xff,
-            (fw >> 8) & 0xff,
-            fw & 0xff,
-        );
-        if chip_id != 0x0009_6281 {
-            dev_warn!(
-                dev,
-                "SC96281 at 0x{:02x}: unexpected chip id 0x{:08x} (expected 0x00096281)\n",
-                idev.addr(),
-                chip_id,
-            );
+            Err(_) => {
+                // SC96281 is unpowered while idle (no RX pad and TX boost off).
+                // Stock sc96281_comp.ko defers I2C check until after TX boost ramps up.
+                dev_info!(
+                    dev,
+                    "SC96281 at 0x{:02x}: unpowered at probe (normal until TX boost enabled)\n",
+                    idev.addr(),
+                );
+            }
         }
 
         let initial_req = module_parameters::enable_tx.value() != 0;
