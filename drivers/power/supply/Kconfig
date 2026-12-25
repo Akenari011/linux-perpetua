@@ -270,6 +270,15 @@ config CHARGER_SC8541_RS
 	  protection thresholds and reports the device state; direct charging
 	  is left disabled.
 
+config CHARGER_SC7601_RS
+	tristate "Southchip SC7601 flip-cell load switch driver (Rust)"
+	depends on I2C && RUST
+	help
+	  Say Y or M here to enable the Rust driver for the Southchip SC7601
+	  current-limiting load switch on the secondary flip battery cell path.
+	  It configures the charging current limit, low-power mode, pre-charge
+	  and VFC thresholds, and battery OVP threshold.
+
 config BATTERY_OLPC
 	tristate "One Laptop Per Child battery"
 	depends on OLPC_EC

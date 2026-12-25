@@ -801,6 +801,11 @@
 &i2c6 {
 	status = "okay";
 
+	sc7601_loadsw: load-switch@53 {
+		compatible = "southchip,sc7601", "sc7601";
+		reg = <0x53>;
+	};
+
 	fuel_gauge_slave: fuel-gauge@55 {
 		compatible = "ti,bq27z561";
 		reg = <0x55>;
