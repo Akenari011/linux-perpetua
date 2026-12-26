@@ -105,7 +105,7 @@
 /* We always configure 4 bytes per FIFO word */
 #define BYTES_PER_FIFO_WORD		4U
 
-#define DMA_RX_BUF_SIZE		2048
+#define DMA_RX_BUF_SIZE		8192
 
 /* How long the vendor driver waits for the byte that follows a wakeup */
 #define WAKEUP_RX_HOLD_MS	2000
@@ -1044,8 +1044,11 @@ static void qcom_geni_serial_handle_rx_dma(struct uart_port *uport, bool drop)
 	struct qcom_geni_serial_port *port = to_dev_port(uport);
 	u32 rx_in;
 
-	if (!qcom_geni_serial_secondary_active(uport))
+	if (!qcom_geni_serial_secondary_active(uport)) {
+		dev_warn_ratelimited(uport->dev,
+				     "RX DMA complete while secondary inactive\n");
 		return;
+	}
 
 	if (!port->rx_dma_addr)
 		return;
@@ -1054,6 +1057,12 @@ static void qcom_geni_serial_handle_rx_dma(struct uart_port *uport, bool drop)
 				DMA_RX_BUF_SIZE, DMA_FROM_DEVICE);
 
 	rx_in = readl(uport->membase + SE_DMA_RX_LEN_IN);
+	if (rx_in > DMA_RX_BUF_SIZE) {
+		dev_warn_ratelimited(uport->dev,
+				     "RX DMA length %u exceeds buffer %u\n",
+				     rx_in, DMA_RX_BUF_SIZE);
+		rx_in = DMA_RX_BUF_SIZE;
+	}
 	if (!rx_in)
 		dev_warn_ratelimited(uport->dev, "serial engine reports 0 RX bytes in!\n");
 	else if (!drop) {
@@ -1234,11 +1243,14 @@ static irqreturn_t qcom_geni_serial_isr(int isr, void *dev)
 	writel(dma_rx_status, uport->membase + SE_DMA_RX_IRQ_CLR);
 
 	if (s_irq_status & S_RX_FIFO_WR_ERR_EN) {
+		dev_warn_ratelimited(uport->dev, "RX FIFO overrun\n");
 		uport->icount.overrun++;
 		tty_insert_flip_char(tport, 0, TTY_OVERRUN);
 	}
 
 	if (s_irq_status & (S_GP_IRQ_0_EN | S_GP_IRQ_1_EN)) {
+		dev_warn_ratelimited(uport->dev,
+				     "RX parity/GP IRQ status %#x\n", s_irq_status);
 		if (s_irq_status & S_GP_IRQ_0_EN)
 			uport->icount.parity++;
 		drop_rx = true;

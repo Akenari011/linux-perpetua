@@ -449,14 +449,6 @@ static void dsi_pll_enable_pll_bias(struct dsi_pll_7nm *pll)
 
 	spin_lock_irqsave(&pll->pll_enable_lock, flags);
 	if (pll->pll_enable_cnt++) {
-		/*
-		 * On a bonded pair the slave PHY sets pll_enable_cnt = 1 in
-		 * dsi_7nm_phy_enable() without writing PLL_SYSTEM_MUXES, so
-		 * keep the slave muxes programmed when biased via the master.
-		 */
-		if (pll->phy->usecase == MSM_DSI_PHY_SLAVE)
-			writel(0xc0, pll->phy->pll_base +
-			       REG_DSI_7nm_PHY_PLL_SYSTEM_MUXES);
 		spin_unlock_irqrestore(&pll->pll_enable_lock, flags);
 		WARN_ON(pll->pll_enable_cnt == INT_MAX);
 		return;
@@ -703,6 +695,12 @@ static int dsi_7nm_pll_restore_state(struct msm_dsi_phy *phy)
 	u32 val;
 	int ret;
 
+	dev_info(&pll_7nm->phy->pdev->dev,
+		 "pll%d restore: outdiv=%u bit=%u pix=%u mux=%u vco=%llu\n",
+		 pll_7nm->phy->id, cached->pll_out_div, cached->bit_clk_div,
+		 cached->pix_clk_div, cached->pll_mux,
+		 (unsigned long long)pll_7nm->vco_current_rate);
+
 	val = readl(pll_7nm->phy->pll_base + REG_DSI_7nm_PHY_PLL_PLL_OUTDIV_RATE);
 	val &= ~0x3;
 	val |= cached->pll_out_div;
@@ -934,13 +932,22 @@ static int dsi_pll_7nm_init(struct msm_dsi_phy *phy)
 	phy->vco_hw = &pll_7nm->clk_hw;
 
 	/* TODO: Remove this when we have proper display handover support */
-	msm_dsi_phy_pll_save_state(phy);
+	msm_dsi_phy_pll_save_boot_state(phy);
 	/*
 	 * Store also proper vco_current_rate, because its value will be used in
 	 * dsi_7nm_pll_restore_state().
 	 */
 	if (!dsi_pll_7nm_vco_recalc_rate(&pll_7nm->clk_hw, VCO_REF_CLK_RATE))
 		pll_7nm->vco_current_rate = pll_7nm->phy->cfg->min_pll_rate;
+
+	dev_info(&pdev->dev,
+		 "pll%d init: cached outdiv=%u bit=%u pix=%u mux=%u vco=%llu state_saved=%d\n",
+		 phy->id, pll_7nm->cached_state.pll_out_div,
+		 pll_7nm->cached_state.bit_clk_div,
+		 pll_7nm->cached_state.pix_clk_div,
+		 pll_7nm->cached_state.pll_mux,
+		 (unsigned long long)pll_7nm->vco_current_rate,
+		 phy->state_saved);
 
 	return 0;
 }
@@ -1133,6 +1140,14 @@ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
 	}
 	dsi_7nm_phy_load_boot_timing(phy, clk_req);
 
+	dev_info(&phy->pdev->dev,
+		 "phy%d enable: usecase=%d handover=%d boot_stream=%d pll_on=%d state_saved=%d cached[outdiv=%u bit=%u pix=%u mux=%u vco=%llu]\n",
+		 phy->id, phy->usecase, pll->handover, clk_req->boot_stream,
+		 dsi_phy_hw_v4_0_is_pll_on(phy), phy->state_saved,
+		 pll->cached_state.pll_out_div, pll->cached_state.bit_clk_div,
+		 pll->cached_state.pix_clk_div, pll->cached_state.pll_mux,
+		 (unsigned long long)pll->vco_current_rate);
+
 	/*
 	 * The host takes over the video stream the bootloader started: the PHY
 	 * and its PLL carry it and stay as they run.
@@ -1149,13 +1164,28 @@ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
 	 * itself and the PHY it clocks, so that stopping it shuts it down.
 	 */
 	if (pll->handover) {
+		bool pll_was_on = dsi_phy_hw_v4_0_is_pll_on(phy);
+
 		pll->handover = false;
-		if (dsi_phy_hw_v4_0_is_pll_on(phy)) {
-			dsi_pll_7nm_take_bias(pll, 1);
-			if (pll->slave)
-				dsi_pll_7nm_take_bias(pll->slave, 1);
-			dsi_pll_7nm_stop(pll);
-		}
+		/*
+		 * Do not trust the bootloader PLL state bit: after a forced
+		 * reboot it can still be running while the register reads 0.
+		 * Stop it unconditionally before programming our own mode, or
+		 * the two states collide and the DSI command DMA hangs (-110).
+		 */
+		dsi_pll_7nm_take_bias(pll, 1);
+		if (pll->slave)
+			dsi_pll_7nm_take_bias(pll->slave, 1);
+		dsi_pll_7nm_stop(pll);
+		/*
+		 * The bootloader PLL is stopped and this PHY is about to be
+		 * programmed for our own mode: do not restore the probe-time
+		 * bootloader state over the fresh configuration.
+		 */
+		phy->state_saved = false;
+		dev_info(&phy->pdev->dev,
+			 "phy%d: bootloader PLL was_on=%d; stopped unconditionally (pll_on now %d)\n",
+			 phy->id, pll_was_on, dsi_phy_hw_v4_0_is_pll_on(phy));
 	}
 
 	if (dsi_phy_hw_v4_0_is_pll_on(phy))
@@ -1271,6 +1301,12 @@ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
 	data = DSI_7nm_PHY_CMN_CTRL_0_DIGTOP_PWRDN_B |
 	       DSI_7nm_PHY_CMN_CTRL_0_PLL_SHUTDOWNB;
 	writel(data, base + REG_DSI_7nm_PHY_CMN_CTRL_0);
+	/*
+	 * Route the PLL output to the lanes here: pll_enable_cnt is already 1,
+	 * so dsi_pll_enable_pll_bias() takes its early return and never writes
+	 * PLL_SYSTEM_MUXES on this enable (the register would stay 0x0).
+	 */
+	writel(0xc0, pll->phy->pll_base + REG_DSI_7nm_PHY_PLL_SYSTEM_MUXES);
 	spin_unlock_irqrestore(&pll->pll_enable_lock, flags);
 
 	/* Assert PLL core reset */
@@ -1314,13 +1350,6 @@ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
 
 	/* Remove power down from all blocks */
 	writel(0x7f, base + REG_DSI_7nm_PHY_CMN_CTRL_0);
-
-	/*
-	 * Program the slave PLL's system muxes once power down is cleared;
-	 * leave the master PLL untouched so its VCO configuration stays clean.
-	 */
-	if (phy->usecase == MSM_DSI_PHY_SLAVE)
-		writel(0xc0, phy->pll_base + REG_DSI_7nm_PHY_PLL_SYSTEM_MUXES);
 
 	writel(lane_ctrl0, base + REG_DSI_7nm_PHY_CMN_LANE_CTRL0);
 
@@ -1725,6 +1754,14 @@ const struct msm_dsi_phy_cfg dsi_phy_4nm_8650_cfgs = {
 	.quirks = DSI_PHY_7NM_QUIRK_V5_2,
 };
 
+static void dsi_7nm_phy_stop_pll(struct msm_dsi_phy *phy)
+{
+	struct dsi_pll_7nm *pll = phy->pll_data;
+
+	if (pll && dsi_phy_hw_v4_0_is_pll_on(phy))
+		dsi_pll_7nm_stop(pll);
+}
+
 const struct msm_dsi_phy_cfg dsi_phy_3nm_8750_cfgs = {
 	.has_phy_lane = true,
 	.regulator_data = dsi_phy_7nm_98000uA_regulators,
@@ -1732,6 +1769,7 @@ const struct msm_dsi_phy_cfg dsi_phy_3nm_8750_cfgs = {
 	.ops = {
 		.enable = dsi_7nm_phy_enable,
 		.disable = dsi_7nm_phy_disable,
+		.stop_pll = dsi_7nm_phy_stop_pll,
 		.pll_init = dsi_pll_7nm_init,
 		.save_pll_state = dsi_7nm_pll_save_state,
 		.restore_pll_state = dsi_7nm_pll_restore_state,

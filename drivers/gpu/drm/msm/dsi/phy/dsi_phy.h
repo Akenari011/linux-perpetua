@@ -18,6 +18,7 @@ struct msm_dsi_phy_ops {
 	int (*enable)(struct msm_dsi_phy *phy,
 			struct msm_dsi_phy_clk_request *clk_req);
 	void (*disable)(struct msm_dsi_phy *phy);
+	void (*stop_pll)(struct msm_dsi_phy *phy);
 	void (*save_pll_state)(struct msm_dsi_phy *phy);
 	int (*restore_pll_state)(struct msm_dsi_phy *phy);
 	bool (*set_continuous_clock)(struct msm_dsi_phy *phy, bool enable);
@@ -109,6 +110,8 @@ struct msm_dsi_phy {
 
 	struct regulator_bulk_data *supplies;
 	struct clk *ahb_clk;
+	bool ahb_clk_prepared;
+	bool ahb_clk_enabled;
 
 	struct msm_dsi_dphy_timing timing;
 	const struct msm_dsi_phy_cfg *cfg;
@@ -125,11 +128,14 @@ struct msm_dsi_phy {
 	struct clk_hw_onecell_data *provided_clocks;
 
 	bool state_saved;
+	/* Driver owns the PHY: regulators on, ops.enable done, PM ref held. */
+	bool enabled;
 };
 
 /*
  * PHY internal functions
  */
+void msm_dsi_phy_pll_save_boot_state(struct msm_dsi_phy *phy);
 int msm_dsi_dphy_timing_calc(struct msm_dsi_dphy_timing *timing,
 			     struct msm_dsi_phy_clk_request *clk_req);
 int msm_dsi_dphy_timing_calc_v2(struct msm_dsi_dphy_timing *timing,

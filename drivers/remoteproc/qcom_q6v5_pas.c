@@ -946,6 +946,11 @@ static int qcom_pas_probe(struct platform_device *pdev)
 
 	rproc->has_iommu = of_property_present(pdev->dev.of_node, "iommus");
 	rproc->auto_boot = desc->auto_boot;
+	if (desc->pas_id == 4 && of_machine_is_compatible("xiaomi,bixi")) {
+		rproc->recovery_disabled = true;
+		dev_info(&pdev->dev,
+			 "bixi: disabling automatic modem recovery to prevent SoC reset on restart\n");
+	}
 	rproc_coredump_set_elf_info(rproc, ELFCLASS32, EM_NONE);
 
 	pas = rproc->priv;

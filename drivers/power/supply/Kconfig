@@ -261,6 +261,34 @@ config CHARGER_SC8547_SVOOC
 	  The Qualcomm PMIC GLINK USB supply detects the charger and gives
 	  up its input while the pumps charge.
 
+config CHARGER_SC8541_RS
+	tristate "Southchip SC8541 charge pump driver (Rust)"
+	depends on I2C && RUST
+	help
+	  Say Y or M here to enable the Rust driver for the Southchip SC8541
+	  dual 2:1 switched capacitor charge pump.  It programs the hardware
+	  protection thresholds and reports the device state; direct charging
+	  is left disabled.
+
+config CHARGER_SC7601_RS
+	tristate "Southchip SC7601 flip-cell load switch driver (Rust)"
+	depends on I2C && RUST
+	help
+	  Say Y or M here to enable the Rust driver for the Southchip SC7601
+	  current-limiting load switch on the secondary flip battery cell path.
+	  It configures the charging current limit, low-power mode, pre-charge
+	  and VFC thresholds, and battery OVP threshold.
+
+config CHARGER_SC96281_RS
+	tristate "Southchip SC96281 reverse wireless charger (TX) driver (Rust)"
+	depends on I2C && RUST
+	help
+	  Say Y or M here to enable the Rust driver for the Southchip SC96281
+	  wireless charger in reverse (TX) mode.  It drives the Qi transmitter
+	  state machine and coordinates the PMIC reverse boost and the SC8541
+	  OVP gate through the Xiaomi MCA charger driver.  MTP/firmware
+	  programming registers are permanently blocked.
+
 config BATTERY_OLPC
 	tristate "One Laptop Per Child battery"
 	depends on OLPC_EC
@@ -1332,6 +1360,15 @@ config BATTERY_QCOM_FG
 	help
 	  Say Y or M here to enable battery monitoring through the fuel gauge
 	  found in the Qualcomm PM8150B and related PMICs.
+
+config CHARGER_XIAOMI_MCA
+	tristate "Xiaomi MCA ADSP PMIC GLINK charger driver"
+	depends on QCOM_PMIC_GLINK
+	help
+	  Say Y to enable main-buck (PMIH010x) charging on Xiaomi devices using
+	  the Xiaomi ADSP MCA property protocol over Qualcomm PMIC GLINK.
+	  The driver only drives the main buck charger and leaves VTERM, ITERM,
+	  VINDPM, wireless and charge-pump settings untouched.
 
 config FUEL_GAUGE_MM8013
 	tristate "Mitsumi MM8013 fuel gauge driver"

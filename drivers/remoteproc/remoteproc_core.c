@@ -2325,6 +2325,13 @@ int rproc_add(struct rproc *rproc)
 		goto rproc_remove_cdev;
 	}
 
+	if (rproc->name && !strcmp(rproc->name, "modem") &&
+	    of_machine_is_compatible("xiaomi,bixi")) {
+		rproc->recovery_disabled = true;
+		dev_info(dev,
+			 "bixi: disabling automatic modem recovery to prevent SoC reset on restart\n");
+	}
+
 	dev_info(dev, "%s is available\n", rproc->name);
 
 	/* create debugfs entries */

@@ -478,6 +478,37 @@ impl<Ctx: device::DeviceContext> I2cClient<Ctx> {
     fn as_raw(&self) -> *mut bindings::i2c_client {
         self.0.get()
     }
+
+    /// Returns the I2C address of the client.
+    #[inline]
+    pub fn addr(&self) -> u16 {
+        // SAFETY: `self.as_raw()` returns a valid pointer to a `struct i2c_client`.
+        unsafe { (*self.as_raw()).addr }
+    }
+
+    /// Reads a byte from a register using the SMBus byte-data protocol.
+    pub fn smbus_read_byte_data(&self, command: u8) -> Result<u8> {
+        // SAFETY: `self.as_raw()` returns a valid pointer to a `struct i2c_client`.
+        let ret = unsafe { bindings::i2c_smbus_read_byte_data(self.as_raw(), command) };
+
+        if ret < 0 {
+            Err(Error::from_errno(ret))
+        } else {
+            Ok(ret as u8)
+        }
+    }
+
+    /// Writes a byte to a register using the SMBus byte-data protocol.
+    pub fn smbus_write_byte_data(&self, command: u8, value: u8) -> Result {
+        // SAFETY: `self.as_raw()` returns a valid pointer to a `struct i2c_client`.
+        let ret = unsafe { bindings::i2c_smbus_write_byte_data(self.as_raw(), command, value) };
+
+        if ret < 0 {
+            Err(Error::from_errno(ret))
+        } else {
+            Ok(())
+        }
+    }
 }
 
 // SAFETY: `I2cClient` is a transparent wrapper of `struct i2c_client`.

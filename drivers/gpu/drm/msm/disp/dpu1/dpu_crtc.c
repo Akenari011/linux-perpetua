@@ -1324,6 +1324,8 @@ static void dpu_crtc_enable(struct drm_crtc *crtc,
 	DRM_DEBUG_KMS("crtc%d\n", crtc->base.id);
 
 	drm_for_each_encoder_mask(encoder, crtc->dev, crtc->state->encoder_mask) {
+		dev_info(crtc->dev->dev, "dpu_crtc_enable crtc%d enc=%#x sr=%d\n",
+			 crtc->base.id, crtc->state->encoder_mask, old_crtc_state->self_refresh_active);
 		enum dpu_intf_mode mode = dpu_encoder_get_intf_mode(encoder);
 
 		/* in video mode, we hold an extra bandwidth reference
