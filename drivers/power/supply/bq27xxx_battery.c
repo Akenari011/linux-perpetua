@@ -1904,6 +1904,8 @@ static int bq27xxx_battery_current_and_status(
 			val_status->intval = POWER_SUPPLY_STATUS_FULL;
 		else if (di->bat && power_supply_am_i_supplied(di->bat) == 0)
 			val_status->intval = POWER_SUPPLY_STATUS_DISCHARGING;
+		else if (di->bat && power_supply_am_i_supplied(di->bat) > 0)
+			val_status->intval = POWER_SUPPLY_STATUS_CHARGING;
 		else if ((di->opts & BQ27Z561_O_BITS) && (flags & BQ27Z561_FLAG_DIS_CH))
 			val_status->intval = POWER_SUPPLY_STATUS_DISCHARGING;
 		else if (curr > 0)
