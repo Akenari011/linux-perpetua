@@ -1902,6 +1902,10 @@ static int bq27xxx_battery_current_and_status(
 	if (val_status) {
 		if (bq27xxx_battery_is_full(di, flags))
 			val_status->intval = POWER_SUPPLY_STATUS_FULL;
+		else if (di->bat && power_supply_am_i_supplied(di->bat) == 0)
+			val_status->intval = POWER_SUPPLY_STATUS_DISCHARGING;
+		else if ((di->opts & BQ27Z561_O_BITS) && (flags & BQ27Z561_FLAG_DIS_CH))
+			val_status->intval = POWER_SUPPLY_STATUS_DISCHARGING;
 		else if (curr > 0)
 			val_status->intval = POWER_SUPPLY_STATUS_CHARGING;
 		else if (curr < 0)
@@ -2221,8 +2225,8 @@ static void bq27xxx_external_power_changed(struct power_supply *psy)
 {
 	struct bq27xxx_device_info *di = power_supply_get_drvdata(psy);
 
-	/* After charger plug in/out wait 0.5s for things to stabilize */
-	mod_delayed_work(system_percpu_wq, &di->work, HZ / 2);
+	/* Refresh quickly after charger plug in/out so UPower updates promptly */
+	mod_delayed_work(system_percpu_wq, &di->work, HZ / 5);
 }
 
 int bq27xxx_battery_setup(struct bq27xxx_device_info *di)

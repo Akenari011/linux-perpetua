@@ -33,6 +33,7 @@
 #define XMCA_RESP_SIZE			280
 #define XMCA_XFER_TIMEOUT		(2 * HZ)
 #define XMCA_POLL_INTERVAL		(2 * HZ)
+#define XMCA_POLL_INTERVAL_ONLINE	(HZ / 2)
 
 /* PMIH010x main-buck property IDs on owner 0x800a */
 #define XMCA_PROP_CHG_STATUS		0x2001
@@ -1194,11 +1195,16 @@ static void xiamca_poll_work(struct work_struct *work)
 	struct xiaomi_mca_chg *ctx = container_of(to_delayed_work(work),
 						   struct xiaomi_mca_chg,
 						   poll_work);
+	bool online;
 
 	xiamca_sync(ctx);
+	mutex_lock(&ctx->state_lock);
+	online = ctx->st.online && ctx->st.vbus_uv >= XMCA_VBUS_ONLINE_MIN_UV;
+	mutex_unlock(&ctx->state_lock);
 	if (!READ_ONCE(ctx->dying))
 		queue_delayed_work(system_long_wq, &ctx->poll_work,
-				   XMCA_POLL_INTERVAL);
+				   online ? XMCA_POLL_INTERVAL_ONLINE
+					  : XMCA_POLL_INTERVAL);
 }
 
 static void xiamca_event_work(struct work_struct *work)
