@@ -193,21 +193,28 @@ const PPS_LOOP_FAST_STEP_MV: u32 = 60;
 const PPS_LOOP_FAST_ERR_MA: u32 = 800;
 
 /// Cell voltage, state of charge and temperature limits (temperatures are in 0.1 C).
+/// Calibrated to stock `MiCode/kernel_devicetree:bixi-v-oss` (`bixi-charger-common.dtsi`):
+/// - hardware `bat-ovp-alarm-threshold = <4600>`, `bat-ovp-threshold = <4800>` (SC8541 0x00 = 4950 mV)
+/// - stock `ffc_fv = <4580>` (18..48 C), `ffc_volt_para` final target = `4573 mV`
+/// - stock `multi_ibus_th = <2000 1700 600>`, `cp_switch_pmic_th = <1460>` (IBAT ~= 750..850 mA IBUS)
 const CELL_VBAT_MIN_MV: u32 = 3300;
-const CELL_VBAT_DUAL_ENTER_MAX_MV: u32 = 4460;
-const CELL_VBAT_DUAL_EXIT_MV: u32 = 4485;
-const CELL_VBAT_CV_HOLD_MV: u32 = 4505;
-const CELL_VBAT_CV_TAPER_MV: u32 = 4520;
-const CELL_VBAT_CV_FAST_TAPER_MV: u32 = 4532;
-const CELL_VBAT_MAX_MV: u32 = 4500;
-const CELL_VBAT_STOP_MV: u32 = 4540;
-const CELL_SOC_START_MAX: i32 = 91;
-const CELL_SOC_MAX: i32 = 93;
+const CELL_VBAT_DUAL_ENTER_MAX_MV: u32 = 4530;
+const CELL_VBAT_DUAL_EXIT_MV: u32 = 4552;
+const CELL_VBAT_CV_HOLD_MV: u32 = 4563;
+const CELL_VBAT_CV_TAPER_MV: u32 = 4572;
+const CELL_VBAT_CV_FAST_TAPER_MV: u32 = 4578;
+const CELL_VBAT_COOL_CV_TAPER_MV: u32 = 4545;
+const CELL_VBAT_MAX_MV: u32 = 4555;
+const CELL_VBAT_STOP_MV: u32 = 4585;
+const CELL_SOC_START_MAX: i32 = 92;
+const CELL_SOC_MAX: i32 = 94;
 const CELL_TEMP_MIN: i32 = 130;
+const CELL_TEMP_COOL_MAX: i32 = 180;
+const CELL_TEMP_WARM_LOW: i32 = 230;
 const CELL_TEMP_MAX: i32 = 450;
 
-/// Single-pump CV taper handoff threshold to 9V main buck.
-const CP_TAPER_MIN_IBUS_MA: u32 = 1100;
+/// Single-pump CV taper handoff threshold to 9V main buck (stock `cp_switch_pmic_th = 1460` mA IBAT).
+const CP_TAPER_MIN_IBUS_MA: u32 = 850;
 const CP_TAPER_LOW_IBUS_TICKS: u32 = 3;
 
 /// Pump VBUS and die temperature limits.
@@ -216,23 +223,36 @@ const CP_VBUS_MAX_MV: u32 = 11500;
 const CP_TDIE_SOFT_LIMIT_C: u16 = 82;
 const CP_TDIE_MAX_C: u16 = 90;
 
-/// Multi-stage FFC step-down IBUS ceiling (mA) modelled after vendor
-/// `mca_strategy_quickchg` so dual pumps step down smoothly into single-pump CV
-/// (~24W -> ~15W) instead of abruptly dropping to 10W at ~80% SOC.
-fn compute_stage_ibus_cap_ma(vbat_max_mv: u32, cell_t_max: i32, max_tdie_c: u16) -> u32 {
-    let mut cap = if vbat_max_mv < 4250 {
+/// Multi-stage FFC step-down IBUS ceiling (mA) matching stock `bixi-charger-common.dtsi`
+/// (`ffc_volt_para23_30` / `ffc_volt_para30_40`: 13230 -> 11386 -> 9900 -> 5940 mA IBAT,
+/// divided by 2 for 2:1 charge pump IBUS) so 75%..88% SOC sustains ~28W instead of
+/// stalling at ~10W under load IR drop.
+fn compute_stage_ibus_cap_ma(
+    vbat_max_mv: u32,
+    cell_t_min: i32,
+    cell_t_max: i32,
+    max_tdie_c: u16,
+) -> u32 {
+    let mut cap = if vbat_max_mv < 4145 {
         6200
-    } else if vbat_max_mv < 4360 {
-        5200
-    } else if vbat_max_mv < 4440 {
-        4000
+    } else if vbat_max_mv < 4245 {
+        5650
+    } else if vbat_max_mv < 4445 {
+        4950
     } else if vbat_max_mv < CELL_VBAT_DUAL_EXIT_MV {
-        3200
-    } else if vbat_max_mv < 4515 {
-        2500
+        2970
+    } else if vbat_max_mv < CELL_VBAT_CV_HOLD_MV {
+        2400
     } else {
         1800
     };
+
+    // Stock JEITA temperature derating (`normal_volt_para13_18` & `ffc_volt_para18_23` & `40_48`).
+    if cell_t_min < CELL_TEMP_COOL_MAX {
+        cap = cap.min(2400);
+    } else if cell_t_min < CELL_TEMP_WARM_LOW {
+        cap = cap.min(4450);
+    }
 
     if cell_t_max >= 430 {
         cap = cap.min(3200);
@@ -779,10 +799,10 @@ fn check_admission() -> Result<Admission, &'static str> {
         return Err("vbat_min < 3300 mV");
     }
     if cells.vbat_max_mv > CELL_VBAT_MAX_MV {
-        return Err("vbat_max > 4500 mV");
+        return Err("vbat_max > 4555 mV");
     }
     if cells.soc_max >= CELL_SOC_START_MAX {
-        return Err("weighted soc >= 91%");
+        return Err("weighted soc >= 92%");
     }
 
     if pps.t_min < CELL_TEMP_MIN {
@@ -1479,10 +1499,10 @@ fn active_tick<Ctx: DeviceContext>(
         .map_err(|_| "fault 0x19 read failed")?;
 
     if cells.vbat_max_mv >= CELL_VBAT_STOP_MV {
-        return Err("vbat_max >= 4540 mV");
+        return Err("vbat_max >= 4585 mV");
     }
     if cells.soc_max >= CELL_SOC_MAX {
-        return Err("weighted soc >= 93%, handoff to 9V main buck");
+        return Err("weighted soc >= 94%, handoff to 9V main buck");
     }
     if pps.t_min < CELL_TEMP_MIN {
         return Err("cell temp < 13 C");
@@ -1517,7 +1537,12 @@ fn active_tick<Ctx: DeviceContext>(
     let target_param = module_parameters::target_ibus_ma
         .value()
         .clamp(TARGET_IBUS_MIN_MA, TARGET_IBUS_MAX_MA);
-    let pre_stage_cap = compute_stage_ibus_cap_ma(cells.vbat_max_mv, pps.t_max, telemetry.tdie_c);
+    let pre_stage_cap = compute_stage_ibus_cap_ma(
+        cells.vbat_max_mv,
+        pps.t_min,
+        pps.t_max,
+        telemetry.tdie_c,
+    );
     let slave_opt = get_slave();
     let mut slave_telemetry: Option<Telemetry> = None;
     let mut slave_f18 = 0u8;
@@ -1539,7 +1564,7 @@ fn active_tick<Ctx: DeviceContext>(
             || pre_stage_cap <= CP_DUAL_MIN_TARGET_MA
         {
             // Step down from dual parallel pumps to single master pump (~24W)
-            // so the master pump carries the full ~2500 mA -> 1400 mA CV load
+            // so the master pump carries the full ~2400 mA -> 850 mA CV load
             // without tripping per-pump BUSUCP under-current protection.
             if let Some(slave) = slave_opt.as_ref() {
                 disable_slave(dev, slave, ctrl, "CV taper single-pump stage");
@@ -1633,7 +1658,8 @@ fn active_tick<Ctx: DeviceContext>(
     let slave_ibus_ma = slave_telemetry.as_ref().map(|t| t.ibus_ma).unwrap_or(0);
     let slave_tdie_c = slave_telemetry.as_ref().map(|t| t.tdie_c).unwrap_or(0);
     let max_tdie_c = telemetry.tdie_c.max(slave_tdie_c);
-    let stage_cap_ma = compute_stage_ibus_cap_ma(cells.vbat_max_mv, pps.t_max, max_tdie_c);
+    let stage_cap_ma =
+        compute_stage_ibus_cap_ma(cells.vbat_max_mv, pps.t_min, pps.t_max, max_tdie_c);
 
     let pps_ma = if ctrl.slave_active {
         pps.max_ma.min(PPS_REQ_DUAL_MAX_MA)
@@ -1646,23 +1672,33 @@ fn active_tick<Ctx: DeviceContext>(
             .ibus_ma
             .saturating_add(if ctrl.slave_active { slave_ibus_ma } else { 0 });
 
-    if cells.vbat_max_mv >= CELL_VBAT_CV_HOLD_MV && total_ibus < CP_TAPER_MIN_IBUS_MA {
+    let cv_hold_mv = if pps.t_min < CELL_TEMP_COOL_MAX {
+        CELL_VBAT_COOL_CV_TAPER_MV - 10
+    } else {
+        CELL_VBAT_CV_HOLD_MV
+    };
+    let cv_taper_mv = if pps.t_min < CELL_TEMP_COOL_MAX {
+        CELL_VBAT_COOL_CV_TAPER_MV
+    } else {
+        CELL_VBAT_CV_TAPER_MV
+    };
+
+    if cells.vbat_max_mv >= cv_hold_mv && total_ibus < CP_TAPER_MIN_IBUS_MA {
         ctrl.taper_low_ibus_ticks += 1;
         if ctrl.taper_low_ibus_ticks >= CP_TAPER_LOW_IBUS_TICKS {
-            return Err("CV taper complete (<1100 mA), handoff to 9V main buck");
+            return Err("CV taper complete (<850 mA), handoff to 9V main buck");
         }
     } else {
         ctrl.taper_low_ibus_ticks = 0;
     }
 
     let mut v_req = ctrl.v_req_mv;
-    // Smooth CV priority over CC for silicon-carbon cells: 20 mV fine step in
-    // normal CV taper (4520..4531 mV), 40 mV step only near the 4540 mV guard.
+    // Smooth CV priority over CC aligned with stock `ffc_fv = 4580 mV` (`4573 mV` final tier).
     if cells.vbat_max_mv >= CELL_VBAT_CV_FAST_TAPER_MV {
         v_req = v_req.saturating_sub(PPS_LOOP_STEP_MV);
-    } else if cells.vbat_max_mv >= CELL_VBAT_CV_TAPER_MV {
+    } else if cells.vbat_max_mv >= cv_taper_mv {
         v_req = v_req.saturating_sub(PPS_STEP_MV);
-    } else if cells.vbat_max_mv >= CELL_VBAT_CV_HOLD_MV {
+    } else if cells.vbat_max_mv >= cv_hold_mv {
         if total_ibus > target_ma {
             v_req = v_req.saturating_sub(PPS_STEP_MV);
         }
