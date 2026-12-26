@@ -12,13 +12,16 @@
  * they run while the sensor is powered.
  */
 #include <linux/atomic.h>
+#include <linux/capability.h>
 #include <linux/clk.h>
+#include <linux/cred.h>
 #include <linux/delay.h>
 #include <linux/fs.h>
 #include <linux/tee_fp.h>
 #include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
 #include <linux/kref.h>
+#include <linux/ktime.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -31,6 +34,8 @@
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 
+#define TEE_FP_RESET_MIN_INTERVAL_NS	(10ULL * NSEC_PER_MSEC)
+
 struct tee_fp_data {
 	unsigned int settle_us;
 	bool retain_in_suspend;
@@ -42,6 +47,7 @@ struct tee_fp {
 	unsigned int settle_us; /* After reset is released. */
 	bool retain_in_suspend;
 	struct mutex lock; /* Serializes control, close and removal. */
+	struct mutex read_lock; /* Serializes read() access to seen. */
 	struct kref ref;
 	struct gpio_desc *reset, *interrupt;
 	struct regulator *vdd;
@@ -50,6 +56,7 @@ struct tee_fp {
 	wait_queue_head_t wait;
 	atomic_t sequence;
 	u32 seen, reset_sequence;
+	u64 last_reset_ns;
 	int irq;
 	bool opened, powered, removed, suspended_powered, suspended_wakeup;
 };
@@ -84,6 +91,7 @@ static int tee_fp_power_on(struct tee_fp *fp)
 		return ret;
 	}
 	tee_fp_reset(fp);
+	fp->last_reset_ns = ktime_get_ns();
 	fp->powered = true;
 	enable_irq(fp->irq);
 	return 0;
@@ -95,15 +103,28 @@ static int tee_fp_power_off(struct tee_fp *fp)
 
 	if (!fp->powered)
 		return 0;
-	disable_irq(fp->irq);
+	if (!fp->suspended_powered)
+		disable_irq(fp->irq);
+	if (fp->suspended_wakeup)
+		disable_irq_wake(fp->irq);
 	gpiod_set_value_cansleep(fp->reset, 1);
 	ret = regulator_disable(fp->vdd);
 	if (ret) {
-		enable_irq(fp->irq);
+		if (!fp->suspended_powered && !fp->suspended_wakeup) {
+			gpiod_set_value_cansleep(fp->reset, 0);
+			usleep_range(fp->settle_us, fp->settle_us + 1000);
+		}
+		if (fp->suspended_wakeup)
+			enable_irq_wake(fp->irq);
+		if (!fp->suspended_powered)
+			enable_irq(fp->irq);
 		return ret;
 	}
-	clk_bulk_disable_unprepare(fp->num_clks, fp->clks);
+	if (!fp->suspended_powered && !fp->suspended_wakeup)
+		clk_bulk_disable_unprepare(fp->num_clks, fp->clks);
 	fp->powered = false;
+	fp->suspended_powered = false;
+	fp->suspended_wakeup = false;
 	return 0;
 }
 
@@ -124,6 +145,9 @@ static int tee_fp_open(struct inode *inode, struct file *file)
 					   struct tee_fp, misc);
 	int ret = 0;
 
+	if (!uid_eq(current_euid(), GLOBAL_ROOT_UID) && !capable(CAP_SYS_ADMIN))
+		return -EPERM;
+
 	mutex_lock(&fp->lock);
 	if (fp->removed) {
 		ret = -ENODEV;
@@ -131,7 +155,7 @@ static int tee_fp_open(struct inode *inode, struct file *file)
 		ret = -EBUSY;
 	} else {
 		fp->opened = true;
-		fp->seen = atomic_read(&fp->sequence);
+		WRITE_ONCE(fp->seen, atomic_read(&fp->sequence));
 		kref_get(&fp->ref);
 		file->private_data = fp;
 	}
@@ -173,10 +197,19 @@ static long tee_fp_ioctl(struct file *file, unsigned int cmd,
 		ret = tee_fp_power_off(fp);
 		break;
 	case TEE_FP_IOC_RESET:
-		if (!fp->powered)
+		if (!fp->powered) {
 			ret = -EHOSTDOWN;
-		else
-			tee_fp_reset(fp);
+		} else {
+			u64 now = ktime_get_ns();
+
+			if (fp->last_reset_ns && now >= fp->last_reset_ns &&
+			    now - fp->last_reset_ns < TEE_FP_RESET_MIN_INTERVAL_NS) {
+				ret = -EBUSY;
+			} else {
+				tee_fp_reset(fp);
+				fp->last_reset_ns = ktime_get_ns();
+			}
+		}
 		break;
 	case TEE_FP_IOC_GET_STATE:
 		state = (struct tee_fp_state) {
@@ -200,7 +233,7 @@ static long tee_fp_ioctl(struct file *file, unsigned int cmd,
 }
 
 static ssize_t tee_fp_read(struct file *file, char __user *buf,
-			      size_t count, loff_t *offset)
+			   size_t count, loff_t *offset)
 {
 	struct tee_fp *fp = file->private_data;
 	u32 sequence;
@@ -208,9 +241,19 @@ static ssize_t tee_fp_read(struct file *file, char __user *buf,
 
 	if (count < sizeof(sequence))
 		return -EINVAL;
-	if (READ_ONCE(fp->removed))
-		return -ENODEV;
-	if (atomic_read(&fp->sequence) == READ_ONCE(fp->seen)) {
+
+	for (;;) {
+		ret = mutex_lock_interruptible(&fp->read_lock);
+		if (ret)
+			return ret;
+		if (READ_ONCE(fp->removed)) {
+			mutex_unlock(&fp->read_lock);
+			return -ENODEV;
+		}
+		sequence = atomic_read(&fp->sequence);
+		if (sequence != READ_ONCE(fp->seen))
+			break;
+		mutex_unlock(&fp->read_lock);
 		if (file->f_flags & O_NONBLOCK)
 			return -EAGAIN;
 		ret = wait_event_interruptible(fp->wait,
@@ -219,12 +262,13 @@ static ssize_t tee_fp_read(struct file *file, char __user *buf,
 		if (ret)
 			return ret;
 	}
-	if (READ_ONCE(fp->removed))
-		return -ENODEV;
-	sequence = atomic_read(&fp->sequence);
-	if (copy_to_user(buf, &sequence, sizeof(sequence)))
+
+	if (copy_to_user(buf, &sequence, sizeof(sequence))) {
+		mutex_unlock(&fp->read_lock);
 		return -EFAULT;
+	}
 	WRITE_ONCE(fp->seen, sequence);
+	mutex_unlock(&fp->read_lock);
 	return sizeof(sequence);
 }
 
@@ -262,6 +306,7 @@ static int tee_fp_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	fp->dev = dev;
 	mutex_init(&fp->lock);
+	mutex_init(&fp->read_lock);
 	kref_init(&fp->ref);
 	init_waitqueue_head(&fp->wait);
 	atomic_set(&fp->sequence, 0);
@@ -325,11 +370,31 @@ static void tee_fp_remove(struct platform_device *pdev)
 	device_init_wakeup(&pdev->dev, false);
 	misc_deregister(&fp->misc);
 	mutex_lock(&fp->lock);
-	fp->removed = true;
-	if (tee_fp_power_off(fp))
+	WRITE_ONCE(fp->removed, true);
+	if (fp->suspended_powered) {
+		gpiod_set_value_cansleep(fp->reset, 1);
+		if (regulator_disable(fp->vdd))
+			dev_err(&pdev->dev,
+				"Failed to disable fingerprint supply\n");
+		fp->powered = false;
+		fp->suspended_powered = false;
+	} else if (fp->suspended_wakeup) {
+		disable_irq_wake(fp->irq);
+		disable_irq(fp->irq);
+		gpiod_set_value_cansleep(fp->reset, 1);
+		if (regulator_disable(fp->vdd))
+			dev_err(&pdev->dev,
+				"Failed to disable fingerprint supply\n");
+		fp->powered = false;
+		fp->suspended_wakeup = false;
+	} else if (tee_fp_power_off(fp)) {
 		dev_err(&pdev->dev, "Failed to disable fingerprint supply\n");
+		disable_irq(fp->irq);
+		clk_bulk_disable_unprepare(fp->num_clks, fp->clks);
+		fp->powered = false;
+	}
 	mutex_unlock(&fp->lock);
-	wake_up_interruptible(&fp->wait);
+	wake_up_all(&fp->wait);
 	devm_free_irq(&pdev->dev, fp->irq, fp);
 	kref_put(&fp->ref, tee_fp_free);
 }
@@ -377,6 +442,12 @@ static int tee_fp_resume(struct device *dev)
 		if (!ret) {
 			enable_irq(fp->irq);
 			fp->suspended_powered = false;
+		} else {
+			gpiod_set_value_cansleep(fp->reset, 1);
+			if (!regulator_disable(fp->vdd)) {
+				fp->powered = false;
+				fp->suspended_powered = false;
+			}
 		}
 	}
 	mutex_unlock(&fp->lock);
