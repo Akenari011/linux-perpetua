@@ -946,7 +946,8 @@ fn wls_teardown<'bound>(
 }
 
 /// `/dev/sc96281_wls` control/status misc device.
-struct WlsDev;
+#[pin_data]
+struct WlsDev {}
 
 fn parse_enable(text: &str) -> Result<bool> {
     let value = if let Some(rest) = text.strip_prefix("enable_tx=") {
@@ -1004,13 +1005,13 @@ fn format_status(ctrl: &WlsState, buf: &mut [u8]) -> usize {
 
 #[vtable]
 impl MiscDevice for WlsDev {
-    type Ptr = ();
+    type File = ();
 
     fn open(_file: &File, _misc: &MiscDeviceRegistration<Self>) -> Result<()> {
         Ok(())
     }
 
-    fn read_iter(mut kiocb: Kiocb<'_, Self::Ptr>, iov: &mut IovIterDest<'_>) -> Result<usize> {
+    fn read_iter(mut kiocb: Kiocb<'_, Self::File>, iov: &mut IovIterDest<'_>) -> Result<usize> {
         let mut buf = [0u8; 256];
         let len = match current_data() {
             Some(data) => {
@@ -1022,7 +1023,7 @@ impl MiscDevice for WlsDev {
         iov.simple_read_from_buffer(kiocb.ki_pos_mut(), &buf[..len])
     }
 
-    fn write_iter(mut kiocb: Kiocb<'_, Self::Ptr>, iov: &mut IovIterSource<'_>) -> Result<usize> {
+    fn write_iter(mut kiocb: Kiocb<'_, Self::File>, iov: &mut IovIterSource<'_>) -> Result<usize> {
         let total = iov.len();
         let mut buf = [0u8; 32];
         if total == 0 || total > buf.len() {
@@ -1339,7 +1340,11 @@ impl kernel::InPlaceModule for Sc96281Module {
         };
         try_pin_init!(Self {
             manual_client: create_manual_client()?,
-            _miscdev <- MiscDeviceRegistration::register(options),
+            // SAFETY: `_miscdev` is pinned inside `Sc96281Module` until module unload and
+            // `mem::forget()` is never called on it.
+            _miscdev <- unsafe {
+                MiscDeviceRegistration::register(options, try_pin_init!(WlsDev {}))
+            },
             _driver <- kernel::driver::Registration::new(
                 <Self as kernel::ModuleMetadata>::NAME,
                 module,
