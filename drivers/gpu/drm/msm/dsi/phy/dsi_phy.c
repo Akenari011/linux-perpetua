@@ -871,7 +871,7 @@ void __exit msm_dsi_phy_driver_unregister(void)
  * The cycle is skipped if another PHY is already enabled or is being enabled
  * concurrently, and it is never re-triggered by a link reset.
  */
-static int bixi_phy_rail_cycle_once(struct msm_dsi_phy *phy, bool was_on)
+static int bixi_phy_rail_cycle_once(struct msm_dsi_phy *phy)
 {
 	struct device *dev = &phy->pdev->dev;
 	struct regulator *supply = phy->supplies[0].consumer;
@@ -883,11 +883,13 @@ static int bixi_phy_rail_cycle_once(struct msm_dsi_phy *phy, bool was_on)
 		return 0;
 	}
 	bixi_phy_rail_cycled = true;
-	if (!was_on) {
-		mutex_unlock(&bixi_phy_rail_lock);
-		return 0;
-	}
 
+	/*
+	 * RPMh LDOs (vreg_l3i_0p88) return -EINVAL from regulator_is_enabled()
+	 * until first enabled, so bootloader state cannot be probed. Always do
+	 * one balanced disable/enable cold-cycle once per boot before the first
+	 * PHY is configured.
+	 */
 	ret = regulator_disable(supply);
 	if (ret) {
 		mutex_unlock(&bixi_phy_rail_lock);
@@ -904,7 +906,7 @@ static int bixi_phy_rail_cycle_once(struct msm_dsi_phy *phy, bool was_on)
 		return ret;
 	}
 
-	dev_info(dev, "bixi: DSI PHY supply %s was on; cycled once before first enable\n",
+	dev_info(dev, "bixi: DSI PHY supply %s cold-cycled once before first enable\n",
 		 phy->supplies[0].supply);
 	return 0;
 }
@@ -914,7 +916,6 @@ int msm_dsi_phy_enable(struct msm_dsi_phy *phy,
 			struct msm_dsi_phy_shared_timings *shared_timings)
 {
 	struct device *dev;
-	bool rail_was_on = false;
 	bool cycle_rail = false;
 	int ret;
 
@@ -944,7 +945,6 @@ int msm_dsi_phy_enable(struct msm_dsi_phy *phy,
 
 	if (of_machine_is_compatible("xiaomi,bixi") &&
 	    phy->cfg->num_regulators > 0) {
-		rail_was_on = regulator_is_enabled(phy->supplies[0].consumer) > 0;
 		/* Taking over a running bootloader stream: keep its rail up. */
 		cycle_rail = !(clk_req && clk_req->boot_stream);
 	}
@@ -957,7 +957,7 @@ int msm_dsi_phy_enable(struct msm_dsi_phy *phy,
 	}
 
 	if (cycle_rail) {
-		ret = bixi_phy_rail_cycle_once(phy, rail_was_on);
+		ret = bixi_phy_rail_cycle_once(phy);
 		if (ret)
 			goto rail_cycle_fail;
 	}

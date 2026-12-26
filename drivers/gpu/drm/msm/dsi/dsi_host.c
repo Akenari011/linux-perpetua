@@ -1673,6 +1673,8 @@ static int dsi_host_reset_link(struct msm_dsi_host *msm_host)
 	}
 	msm_dsi_host_power_off(&msm_host->base);
 	msm_dsi_phy_disable(msm_host->phy);
+	if (of_machine_is_compatible("xiaomi,bixi"))
+		msleep(20);
 	msm_dsi_phy_request_rail_cycle(msm_host->phy);
 	/* Pulse PHY_RESET with bus clocks active to clear stale lane state. */
 	msm_dsi_host_reset_phy(&msm_host->base);
@@ -1822,11 +1824,13 @@ static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
 		return len;
 
 	status0 = dsi_read(msm_host, REG_DSI_STATUS0);
-	pr_err("dsi%d cmd dma timeout: intr=0x%08x status0=0x%08x fifo=0x%08x ctrl=0x%08x clk_status=0x%08x dma=0x%08x len=%u phy_rst=0x%08x byte=%lu pixel=%lu\n",
+	pr_err("dsi%d cmd dma timeout: intr=0x%08x status0=0x%08x fifo=0x%08x ctrl=0x%08x clk_status=0x%08x lane=0x%08x dma_ctrl=0x%08x dma=0x%08x len=%u phy_rst=0x%08x byte=%lu pixel=%lu\n",
 	       msm_host->id, intr, status0,
 	       dsi_read(msm_host, REG_DSI_FIFO_STATUS),
 	       dsi_read(msm_host, REG_DSI_CTRL),
 	       dsi_read(msm_host, REG_DSI_CLK_STATUS),
+	       dsi_read(msm_host, REG_DSI_LANE_STATUS),
+	       dsi_read(msm_host, REG_DSI_CMD_DMA_CTRL),
 	       dsi_read(msm_host, REG_DSI_DMA_BASE),
 	       dsi_read(msm_host, REG_DSI_DMA_LEN),
 	       dsi_read(msm_host, REG_DSI_PHY_RESET),

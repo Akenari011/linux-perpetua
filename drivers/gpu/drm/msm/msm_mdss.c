@@ -322,8 +322,16 @@ static int msm_mdss_disable(struct msm_mdss *msm_mdss)
 	if (msm_mdss->reg_bus_path)
 		icc_set_bw(msm_mdss->reg_bus_path, 0, 0);
 
-	if (msm_mdss->pd_list)
+	if (msm_mdss->pd_list) {
+		/*
+		 * Bixi: SM8750 MDSS GDSCs use HW_CTRL_SKIP_DIS, where gdsc_disable()
+		 * returns -EBUSY if HW has not finished collapsing after clocks gate.
+		 * Give HW a brief window to settle once clocks are off.
+		 */
+		if (of_machine_is_compatible("xiaomi,bixi"))
+			usleep_range(1000, 2000);
 		msm_mdss_power_domains_off(msm_mdss, msm_mdss->pd_list->num_pds);
+	}
 
 	return 0;
 }
@@ -361,6 +369,11 @@ static int msm_mdss_reset(struct device *dev)
 	 */
 	msleep(20);
 	reset_control_deassert(reset);
+	if (of_machine_is_compatible("xiaomi,bixi")) {
+		/* Match msm_mdss_takeover(): wait after deassert before register writes. */
+		msleep(20);
+		dev_info(dev, "bixi: early MDSS core reset (assert 20ms, deassert 20ms)\n");
+	}
 
 	reset_control_put(reset);
 
@@ -409,8 +422,14 @@ static struct msm_mdss *msm_mdss_init(struct platform_device *pdev, bool is_mdp5
 	 * SM8750's reset here stopped the bootloader's video stream and its
 	 * PLLs before the DSI hosts could take it over.
 	 */
+	/*
+	 * Bixi uses command-mode panels and never takes over a bootloader video
+	 * stream, so do the core reset early before the boot GDSC power cycle
+	 * instead of leaving stale core-reset state across DPU/DSI bind.
+	 */
 	bool late_reset = of_device_is_compatible(pdev->dev.of_node, "qcom,kaanapali-mdss") ||
-			  of_device_is_compatible(pdev->dev.of_node, "qcom,sm8750-mdss");
+			  (of_device_is_compatible(pdev->dev.of_node, "qcom,sm8750-mdss") &&
+			   !of_machine_is_compatible("xiaomi,bixi"));
 	int ret;
 	int irq;
 
@@ -550,6 +569,7 @@ static int mdss_probe(struct platform_device *pdev)
 
 		if (pci) {
 			pci_dev_put(pci);
+			msleep(120);
 			dev_info(dev, "bixi: WCN7860 PCIe ready before mdss_probe\n");
 		} else {
 			if (!defer_deadline)
@@ -580,9 +600,23 @@ static int mdss_probe(struct platform_device *pdev)
 	    of_device_is_compatible(dev->of_node, "qcom,sm8550-mdss") ||
 	    of_device_is_compatible(dev->of_node, "qcom,sm8475-mdss") ||
 	    of_machine_is_compatible("xiaomi,bixi")) {
-		dev_pm_genpd_release_boot_on(dev);
+		if (mdss->pd_list) {
+			int i;
+
+			for (i = 0; i < mdss->pd_list->num_pds; i++)
+				dev_pm_genpd_release_boot_on(mdss->pd_list->pd_devs[i]);
+		} else {
+			dev_pm_genpd_release_boot_on(dev);
+		}
 		pm_runtime_get_sync(dev);
 		pm_runtime_put_sync(dev);
+		if (of_machine_is_compatible("xiaomi,bixi") && mdss->pd_list) {
+			dev_info(dev, "bixi: MDSS post-reset power cycle done (pd0_on=%d pd1_on=%d)\n",
+				 mdss->pd_list->num_pds > 0 ?
+				 dev_pm_genpd_is_on(mdss->pd_list->pd_devs[0]) : -1,
+				 mdss->pd_list->num_pds > 1 ?
+				 dev_pm_genpd_is_on(mdss->pd_list->pd_devs[1]) : -1);
+		}
 	}
 
 	/*
