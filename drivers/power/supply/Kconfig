@@ -1364,6 +1364,7 @@ config BATTERY_QCOM_FG
 config CHARGER_XIAOMI_MCA
 	tristate "Xiaomi MCA ADSP PMIC GLINK charger driver"
 	depends on QCOM_PMIC_GLINK
+	select CRYPTO_LIB_SHA256
 	help
 	  Say Y to enable main-buck (PMIH010x) charging on Xiaomi devices using
 	  the Xiaomi ADSP MCA property protocol over Qualcomm PMIC GLINK.

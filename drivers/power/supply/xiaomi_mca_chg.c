@@ -8,16 +8,20 @@
  * wireless boost helpers below only program the ADSP reverse-boost properties
  * when explicitly called by the SC96281 TX driver.
  */
+#include <crypto/sha2.h>
 #include <linux/auxiliary_bus.h>
 #include <linux/completion.h>
+#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/power_supply.h>
+#include <linux/random.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
@@ -48,11 +52,30 @@
 #define XMCA_PROP_IBUS_UA		0x20004
 #define XMCA_PROP_USB_ONLINE		0x20001
 #define XMCA_PROP_USB_REAL_TYPE	0x2000c
+
+/* Fixed low 0x210xx UVDM properties (unshifted across HyperOS 2/3/4 ADSP) */
+#define XMCA_PD_PROP_VERIFY_PROCESS	0x21002
+#define XMCA_PD_PROP_VDM_BASE		0x21003
+#define XMCA_PD_PROP_VDM_VERSION	0x21003 /* cmd 1 */
+#define XMCA_PD_PROP_VDM_VOLTAGE	0x21004 /* cmd 2 */
+#define XMCA_PD_PROP_VDM_TEMP		0x21005 /* cmd 3 */
+#define XMCA_PD_PROP_VDM_SESSION_SEED	0x21006 /* cmd 4 */
+#define XMCA_PD_PROP_VDM_AUTH		0x21007 /* cmd 5 */
+#define XMCA_PD_PROP_VDM_VERIFIED	0x21008 /* cmd 6 */
+#define XMCA_PD_PROP_VDM_REMOVE_COMP	0x21009 /* cmd 7 */
+#define XMCA_PD_PROP_VDM_REV_AUTH	0x2100a /* cmd 8 */
+#define XMCA_PD_PROP_VDM_REQ_PD_DR	0x2100c /* request UFP=1 / DFP=2 */
+
+/* Mid 0x210xx properties (shifted by -1 on legacy ADSP before USB_VID/VDO) */
+#define XMCA_PD_PROP_DATA_ROLE		0x2100d
 #define XMCA_PD_PROP_CURRENT_STATE	0x2100e
 #define XMCA_PD_PROP_ADAPTER_ID	0x2100f
 #define XMCA_PD_PROP_USB_VID		0x21010
 #define XMCA_PD_PROP_PRODUCT_VDO	0x21011
+
+/* High 0x210xx properties (shifted by -3 on legacy ADSP) */
 #define XMCA_PD_PROP_ADAPTER_SVID	0x21012
+#define XMCA_PD_PROP_PD_VERIFIED	0x21013
 #define XMCA_PD_PROP_PDOS		0x21014
 #define XMCA_PD_PROP_UVDM_STATE	0x21015
 #define XMCA_PD_PROP_PPS_MAX_CUR	0x21016
@@ -65,7 +88,11 @@
 #define XMCA_PD_PROP_PPS_MAX_VOLT	0x2101f
 #define XMCA_PD_PROP_CC_STATUS	0x21026
 
-/* Older modem_a ADSP firmware shifts the 0x210xx PD prop table down by 3. */
+#define XMCA_MI_ADAPTER_SVID		0x2717
+#define XMCA_PD_DR_UFP			1
+#define XMCA_PD_DR_DFP			2
+
+/* Older modem_a ADSP firmware shifts the high 0x210xx PD prop table down by 3. */
 #define XMCA_PD_PROP_DELTA_LEGACY	3
 
 #define XMCA_PD_MAX_PDOS		7
@@ -73,18 +100,19 @@
 #define XMCA_PD_PDO_BYTES	(XMCA_PD_MAX_PDOS * XMCA_PD_PDO_WORDS * sizeof(__le32))
 #define XMCA_PD_PPS_STEP_MV		20
 #define XMCA_PD_PPS_STEP_MA		50
-#define XMCA_PD_PPS_MAX_MA		2000
+#define XMCA_PD_PPS_BUCK_MAX_MA	2400
+#define XMCA_PD_PPS_CP_MAX_MA		6500
 #define XMCA_PD_5V_MV			5000
-#define XMCA_FINISH_SOC			90 /* SC8541 CELL_SOC_MAX */
+#define XMCA_FINISH_SOC			95 /* Hand off 9V buck -> 5V trickle at 95% weighted SOC */
 
 #define XMCA_VBUS_ONLINE_MIN_UV	4200000
 #define XMCA_9V_VBUS_MIN_UV		8400000
 #define XMCA_9V_VBUS_MAX_UV		9600000
 #define XMCA_9V_TARGET_MV		9000
-#define XMCA_9V_ICL_MAX_MA		1600
-#define XMCA_9V_ICHG_MAX_MA		2500
-#define XMCA_5V_ICL_MAX_MA		1500
-#define XMCA_5V_ICHG_MAX_MA		1800
+#define XMCA_9V_ICL_MAX_MA		2200
+#define XMCA_9V_ICHG_MAX_MA		3600
+#define XMCA_5V_ICL_MAX_MA		2000
+#define XMCA_5V_ICHG_MAX_MA		2200
 #define XMCA_JEITA_DEFAULT_MA		1500
 #define XMCA_VBUS_LOG_STEP_UV		100000
 
@@ -147,7 +175,11 @@ struct xiaomi_mca_chg {
 	bool charging_enabled;
 	bool pd_9v_tried;
 	bool pd_pdos_done;
-	int pd_prop_delta;		/* ADSP 0x210xx table shift: 0 or -3 */
+	bool mi_auth_tried;
+	bool mi_pd_verified;
+	int pd_prop_delta;		/* ADSP high 0x210xx table shift: 0 or -3 */
+	u32 adapter_svid;
+	u32 adapter_id;
 	enum xiamca_pd_9v_kind pd_9v_kind;
 	u32 pd_9v_ma;
 	u32 pps_min_mv;
@@ -155,6 +187,7 @@ struct xiaomi_mca_chg {
 	u32 pps_max_ma;
 	bool buck_held;
 	bool finish_5v;
+	bool finish_5v_sent;
 	u32 jeita_ichg_ma;
 	bool logged_once;
 	struct xiaomi_mca_status st;
@@ -166,10 +199,16 @@ struct xiaomi_mca_chg {
 	struct power_supply *psy;
 };
 
-/* Map a HyperOS 4 PD prop ID to the active ADSP firmware's 0x210xx table. */
+/* Map a HyperOS 4 high PD prop ID (>= 0x21012) to the active ADSP table. */
 static inline u32 xiamca_pd_prop(const struct xiaomi_mca_chg *ctx, u32 base)
 {
 	return (u32)((int)base + ctx->pd_prop_delta);
+}
+
+/* Map a mid PD prop ID (0x2100d..0x2100f) before USB_VID/PRODUCT_VDO. */
+static inline u32 xiamca_pd_mid_prop(const struct xiaomi_mca_chg *ctx, u32 base)
+{
+	return ctx->pd_prop_delta < 0 ? base - 1 : base;
 }
 
 static DEFINE_MUTEX(xiamca_global_lock);
@@ -191,17 +230,22 @@ module_param(readonly_probe, bool, 0444);
 MODULE_PARM_DESC(readonly_probe,
 		 "Only read and log charger properties; never write any property");
 
-static unsigned int max_icl_ma = 1500;
+static unsigned int max_icl_ma = 2000;
 module_param(max_icl_ma, uint, 0444);
-MODULE_PARM_DESC(max_icl_ma, "5V input current limit in mA (clamped to 500..2000)");
+MODULE_PARM_DESC(max_icl_ma, "5V input current limit in mA (clamped to 500..2200)");
 
-static unsigned int max_ichg_ma = 1500;
+static unsigned int max_ichg_ma = 2200;
 module_param(max_ichg_ma, uint, 0444);
-MODULE_PARM_DESC(max_ichg_ma, "5V charge current limit in mA (clamped to 500..2500)");
+MODULE_PARM_DESC(max_ichg_ma, "5V charge current limit in mA (clamped to 500..2800)");
 
 static bool enable_9v_pd = true;
 module_param(enable_9v_pd, bool, 0444);
 MODULE_PARM_DESC(enable_9v_pd, "Allow safe 9V PD/PPS negotiation (default: true)");
+
+static bool enable_mi_auth = true;
+module_param(enable_mi_auth, bool, 0644);
+MODULE_PARM_DESC(enable_mi_auth,
+		 "Authenticate Xiaomi 0x2717 PD adapters to unlock 67W MiPPS APDO (default: true)");
 
 static bool test_fixed_9v;
 module_param(test_fixed_9v, bool, 0444);
@@ -442,12 +486,106 @@ static u32 xiamca_jeita_limit_ma(struct xiaomi_mca_chg *ctx, int *t_min,
 }
 
 /*
+ * Public Xiaomi MiPPS (0x2717) UVDM challenge-response protocol tables
+ * (10 session seeds x 16B and 10 corresponding HMAC-SHA256 keys x 32B).
+ */
+static const u8 xiamca_mi_session_seeds[10][16] = {
+	{ 0xd6, 0xe9, 0x77, 0x05, 0x06, 0xc7, 0xf5, 0xf4,
+	  0xdf, 0x7a, 0x40, 0x00, 0x8c, 0x74, 0x67, 0xb8 },
+	{ 0x09, 0x60, 0x4e, 0xb9, 0xad, 0x37, 0xe1, 0x7b,
+	  0xd6, 0xb2, 0xa4, 0xf2, 0xa3, 0x51, 0x59, 0x84 },
+	{ 0xf6, 0x29, 0x5c, 0xe3, 0xbd, 0xe8, 0x67, 0x8c,
+	  0x9f, 0xfe, 0xab, 0x61, 0x60, 0x98, 0xab, 0xa0 },
+	{ 0xae, 0x0c, 0x8e, 0xe9, 0xb0, 0x5b, 0xa2, 0x33,
+	  0x79, 0x9b, 0xad, 0xcb, 0x9f, 0xa2, 0x2b, 0x41 },
+	{ 0x56, 0xb7, 0x47, 0x0c, 0x9d, 0x6f, 0x22, 0xca,
+	  0x00, 0x3e, 0x40, 0x32, 0x6f, 0xa7, 0x7e, 0xb5 },
+	{ 0x60, 0x19, 0xb4, 0x57, 0xcd, 0x77, 0xfd, 0x5f,
+	  0xed, 0xff, 0xdc, 0x3d, 0x0e, 0xd0, 0x61, 0x06 },
+	{ 0x09, 0xe4, 0x7c, 0x32, 0x76, 0x0f, 0xb2, 0xfa,
+	  0xcf, 0xc5, 0x84, 0x3d, 0xf0, 0x71, 0x64, 0x65 },
+	{ 0xa6, 0x01, 0x93, 0x4c, 0x14, 0x03, 0xbf, 0xd9,
+	  0x55, 0xeb, 0xd7, 0x7f, 0x50, 0x9b, 0xa1, 0x7f },
+	{ 0x3e, 0x02, 0xb4, 0x4e, 0x19, 0xdc, 0x24, 0xf4,
+	  0x38, 0xe6, 0x2f, 0x02, 0x6a, 0xde, 0x4a, 0xa7 },
+	{ 0x34, 0x3d, 0x6b, 0x41, 0xb9, 0x00, 0xbe, 0xb4,
+	  0xc8, 0xbf, 0x0e, 0x8f, 0xa7, 0xdf, 0x8c, 0x13 },
+};
+
+static const u8 xiamca_mi_adapter_keys[10][32] = {
+	{ 0x5c, 0x4d, 0x41, 0x79, 0xda, 0x15, 0x01, 0xed,
+	  0x11, 0x74, 0x74, 0x92, 0xe2, 0x60, 0x83, 0xd9,
+	  0x6b, 0x8f, 0xbc, 0x73, 0xc8, 0x2e, 0x7b, 0xdf,
+	  0x5d, 0x32, 0x55, 0xc2, 0xa0, 0x36, 0xa1, 0xdc },
+	{ 0x45, 0x54, 0xea, 0x90, 0x7f, 0xc3, 0x25, 0x0d,
+	  0x20, 0x78, 0xbd, 0x62, 0x77, 0xd6, 0xcf, 0x0c,
+	  0xb8, 0x23, 0xe6, 0x22, 0x58, 0xd0, 0x87, 0x37,
+	  0x8a, 0xf2, 0x9c, 0x46, 0x6b, 0x10, 0x10, 0x26 },
+	{ 0x83, 0xd3, 0x06, 0x25, 0xcb, 0x0f, 0x7c, 0xe6,
+	  0xd4, 0x96, 0x49, 0xff, 0x4c, 0xfc, 0xf9, 0xce,
+	  0xbe, 0x62, 0x46, 0x9b, 0x57, 0xe3, 0x1b, 0xa6,
+	  0x2d, 0x01, 0xde, 0x28, 0x10, 0xff, 0x62, 0x1a },
+	{ 0xa1, 0x44, 0x73, 0x05, 0x16, 0x6b, 0x4a, 0x78,
+	  0x6d, 0xf5, 0xdd, 0xd7, 0x07, 0xa8, 0x36, 0x0a,
+	  0x73, 0x28, 0xce, 0xd7, 0x03, 0x84, 0x87, 0x60,
+	  0x7f, 0xa2, 0x11, 0x28, 0xa1, 0x5d, 0x18, 0x64 },
+	{ 0xe4, 0xfb, 0x00, 0xaf, 0xd1, 0x51, 0x86, 0xaf,
+	  0x1a, 0x44, 0x50, 0x20, 0x05, 0xd3, 0xd1, 0xb0,
+	  0xb1, 0xe9, 0xd1, 0xa6, 0x36, 0xa5, 0x1c, 0x26,
+	  0x34, 0x94, 0x22, 0xe7, 0xdb, 0xad, 0xc2, 0x73 },
+	{ 0x46, 0xb8, 0xca, 0xe9, 0xa4, 0x6a, 0x32, 0x54,
+	  0xee, 0x55, 0x12, 0x82, 0xcf, 0x07, 0xb7, 0xbb,
+	  0x6b, 0x2e, 0xf1, 0x2b, 0xf6, 0x15, 0x46, 0x3c,
+	  0x23, 0x9b, 0xb6, 0x3b, 0x98, 0x4e, 0x42, 0xa9 },
+	{ 0xea, 0xf4, 0x5b, 0x6f, 0xf3, 0xcc, 0xce, 0x76,
+	  0x9e, 0x82, 0xbd, 0x0b, 0x00, 0x7b, 0x69, 0xc4,
+	  0x06, 0xa6, 0x6b, 0x98, 0xf4, 0x27, 0xa2, 0xbb,
+	  0xe4, 0x55, 0xd1, 0xff, 0xcb, 0x1e, 0xcd, 0xcc },
+	{ 0xe7, 0x87, 0xdb, 0x56, 0x8b, 0x7d, 0x70, 0x4d,
+	  0x29, 0xcc, 0x50, 0xa2, 0xbb, 0x1e, 0x97, 0x1f,
+	  0x6f, 0x1f, 0xd7, 0xfe, 0x96, 0x04, 0xde, 0xb4,
+	  0xd4, 0xa1, 0xa7, 0xa7, 0x2c, 0x63, 0xff, 0x42 },
+	{ 0xb5, 0xf7, 0x04, 0xa7, 0x5d, 0x0d, 0xb5, 0x4a,
+	  0x0b, 0x5e, 0x73, 0x17, 0x79, 0x94, 0x9b, 0x32,
+	  0x11, 0x05, 0xad, 0xc9, 0xd5, 0xc0, 0x85, 0x8c,
+	  0x50, 0xef, 0xc9, 0xbf, 0x92, 0x89, 0x2c, 0xf4 },
+	{ 0xdf, 0x47, 0xcc, 0x32, 0x49, 0x83, 0x3b, 0xde,
+	  0xfe, 0xb4, 0xa0, 0x4a, 0x25, 0x74, 0x89, 0xfc,
+	  0x75, 0x00, 0xd8, 0x27, 0xb2, 0xb6, 0x6b, 0x26,
+	  0x89, 0xbd, 0xed, 0x7f, 0xfe, 0x49, 0x46, 0x5e },
+};
+
+/* Swap each 32-bit word between wire big-endian octets and ADSP u32 layout. */
+static void xiamca_vdm_swap_words16(u8 out[16], const u8 in[16])
+{
+	unsigned int i;
+
+	for (i = 0; i < 16; i += 4) {
+		out[i + 0] = in[i + 3];
+		out[i + 1] = in[i + 2];
+		out[i + 2] = in[i + 1];
+		out[i + 3] = in[i + 0];
+	}
+}
+
+static bool xiamca_ct_eq16(const u8 a[16], const u8 b[16])
+{
+	u8 diff = 0;
+	unsigned int i;
+
+	for (i = 0; i < 16; i++)
+		diff |= a[i] ^ b[i];
+
+	return diff == 0;
+}
+
+/*
  * Read the 0x21014 PDO list (7 x 3 x __le32 = 84 bytes), the adapter SVID
  * (0x21012) and the PPS capabilities (0x21017/0x21016); prefer a 9V-capable
  * PPS APDO, falling back to a 9V Fixed PDO when no PPS option exists.  Only
  * PDOs with max_mv > 0 && max_ma > 0 are logged.
  *
- * Older modem_a ADSP firmware shifts the whole 0x210xx PD table down by 3
+ * Older modem_a ADSP firmware shifts the high 0x210xx PD table down by 3
  * (PDO list at 0x21011 instead of 0x21014); probe that table once when the
  * default 0x21014 read yields no valid PDO and remember the delta.
  */
@@ -477,8 +615,9 @@ static void xiamca_read_pdos_locked(struct xiaomi_mca_chg *ctx, u32 real_type)
 	ctx->pps_max_mv = 0;
 	ctx->pps_max_ma = 0;
 
-	ret = xiamca_read_raw(ctx, XMCA_PD_PROP_PDOS, raw, sizeof(raw));
-	if (ret || !xiamca_pdo_is_valid(raw)) {
+	ret = xiamca_read_raw(ctx, xiamca_pd_prop(ctx, XMCA_PD_PROP_PDOS),
+			      raw, sizeof(raw));
+	if ((ret || !xiamca_pdo_is_valid(raw)) && ctx->pd_prop_delta == 0) {
 		__le32 legacy[XMCA_PD_MAX_PDOS * XMCA_PD_PDO_WORDS] = {};
 		int lret;
 
@@ -548,6 +687,8 @@ static void xiamca_read_pdos_locked(struct xiaomi_mca_chg *ctx, u32 real_type)
 				     xiamca_pd_prop(ctx, XMCA_PD_PROP_ADAPTER_SVID),
 				     &svid);
 	if (!ret)
+		ctx->adapter_svid = svid;
+	if (!ret)
 		ret = xiamca_read_u32_locked(ctx,
 					     xiamca_pd_prop(ctx, XMCA_PD_PROP_PPS_APDO_MAX),
 					     &pps_apdo_max);
@@ -567,8 +708,19 @@ static void xiamca_read_pdos_locked(struct xiaomi_mca_chg *ctx, u32 real_type)
 			 "PD info: svid=0x%04x pps_apdo_max=%u pps_max_cur=%u mA pps_max_volt=%u mV\n",
 			 svid, pps_apdo_max, pps_max_cur, pps_max_volt);
 
+	if (pps_max_cur >= 2000 && pps_max_cur <= 7000 &&
+	    pps_max_volt >= 9000 && pps_max_volt <= 22000) {
+		if (ctx->pps_max_mv == 0)
+			ctx->pps_min_mv = 5000;
+		if (pps_max_volt > ctx->pps_max_mv)
+			ctx->pps_max_mv = pps_max_volt;
+		if (pps_max_cur > ctx->pps_max_ma)
+			ctx->pps_max_ma = pps_max_cur;
+	}
+
 	pe_state = xiamca_read_u32_or_ffff_locked(ctx,
-						  xiamca_pd_prop(ctx, XMCA_PD_PROP_CURRENT_STATE));
+						  xiamca_pd_mid_prop(ctx,
+								     XMCA_PD_PROP_CURRENT_STATE));
 	typec_mode = xiamca_read_u32_or_ffff_locked(ctx,
 						    xiamca_pd_prop(ctx, XMCA_PD_PROP_TYPEC_MODE));
 	cc_orient = xiamca_read_u32_or_ffff_locked(ctx,
@@ -584,7 +736,10 @@ static void xiamca_read_pdos_locked(struct xiaomi_mca_chg *ctx, u32 real_type)
 		 pe_state, typec_mode, cc_orient, cc_status, uvdm, ibus);
 
 	adapter_id = xiamca_read_u32_or_ffff_locked(ctx,
-						    xiamca_pd_prop(ctx, XMCA_PD_PROP_ADAPTER_ID));
+						    xiamca_pd_mid_prop(ctx,
+								       XMCA_PD_PROP_ADAPTER_ID));
+	if (adapter_id != U32_MAX && adapter_id != 0)
+		ctx->adapter_id = adapter_id;
 	usb_vid = xiamca_read_u32_or_ffff_locked(ctx,
 						 xiamca_pd_prop(ctx, XMCA_PD_PROP_USB_VID));
 	product_vdo = xiamca_read_u32_or_ffff_locked(ctx,
@@ -598,9 +753,241 @@ static void xiamca_read_pdos_locked(struct xiaomi_mca_chg *ctx, u32 real_type)
 	if (ctx->pd_9v_kind == XMCA_PD_9V_NONE &&
 	    (real_type == 11 || real_type == 12 || pps_max_cur >= 1000)) {
 		ctx->pd_9v_kind = XMCA_PD_9V_PPS;
-		ctx->pd_9v_ma = (pps_max_cur >= 1000 && pps_max_cur <= 6000) ?
+		ctx->pd_9v_ma = (pps_max_cur >= 1000 && pps_max_cur <= 7000) ?
 				pps_max_cur : 2000;
 	}
+}
+
+static int xiamca_wait_uvdm_state_locked(struct xiaomi_mca_chg *ctx,
+					 u32 want_cmd, unsigned int init_ms,
+					 unsigned int timeout_ms)
+{
+	unsigned int elapsed = 0;
+	u32 st = 0;
+	int ret;
+
+	if (init_ms)
+		msleep(init_ms);
+
+	while (elapsed <= timeout_ms) {
+		ret = xiamca_read_u32_locked(ctx,
+					     xiamca_pd_prop(ctx, XMCA_PD_PROP_UVDM_STATE),
+					     &st);
+		if (!ret && st == want_cmd)
+			return 0;
+		msleep(25);
+		elapsed += 25;
+	}
+
+	dev_warn(ctx->dev, "MiPPS UVDM cmd %u timed out (last uvdm_state=%u)\n",
+		 want_cmd, st);
+	return -ETIMEDOUT;
+}
+
+static bool xiamca_verify_adapter_hmac(u32 seed_idx, const u8 challenge[16],
+				       u32 adapter_id, const u8 rx_digest[16],
+				       u8 out_full_digest[SHA256_DIGEST_SIZE])
+{
+	u8 msg[20];
+
+	if (!adapter_id || adapter_id == U32_MAX)
+		return false;
+
+	memcpy(msg, challenge, 16);
+	msg[16] = (u8)(adapter_id >> 24);
+	msg[17] = (u8)(adapter_id >> 16);
+	msg[18] = (u8)(adapter_id >> 8);
+	msg[19] = (u8)adapter_id;
+
+	hmac_sha256_usingrawkey(xiamca_mi_adapter_keys[seed_idx], 32,
+				msg, sizeof(msg), out_full_digest);
+	memzero_explicit(msg, sizeof(msg));
+
+	return xiamca_ct_eq16(rx_digest, out_full_digest);
+}
+
+/*
+ * Perform the Xiaomi 0x2717 UVDM mutual HMAC-SHA256 handshake over ADSP GLINK
+ * to unlock the full 67W (11V / 6.1A..6.7A) Mi Turbo Charge PPS APDO.
+ * Caller must hold ctx->io_lock while the main buck is at 5V (before CP start).
+ */
+static void xiamca_try_mi_pd_auth_locked(struct xiaomi_mca_chg *ctx,
+					 u32 real_type)
+{
+	u8 wire_buf[16] = {}, challenge[16] = {}, rx_digest[16] = {};
+	u8 full_digest[SHA256_DIGEST_SIZE] = {};
+	u32 seed_idx, role = 0, cand_id = 0;
+	unsigned int cmd, attempt;
+	bool matched = false;
+	int ret;
+
+	ctx->mi_auth_tried = true;
+	if (readonly_probe || !enable_mi_auth)
+		return;
+
+	dev_info(ctx->dev,
+		 "MiPPS: starting Xiaomi 0x2717 UVDM authentication (pre-auth PPS %u mV / %u mA)\n",
+		 ctx->pps_max_mv, ctx->pps_max_ma);
+
+	ret = xiamca_write_u32_locked(ctx, XMCA_PD_PROP_VERIFY_PROCESS, 1);
+	if (ret) {
+		dev_warn(ctx->dev, "MiPPS: failed to set VERIFY_PROCESS=1: %d\n",
+			 ret);
+		return;
+	}
+
+	/* Ensure DFP data role so the port can initiate UVDM commands. */
+	if (xiamca_read_u32_locked(ctx,
+				   xiamca_pd_mid_prop(ctx, XMCA_PD_PROP_DATA_ROLE),
+				   &role) || role != XMCA_PD_DR_DFP) {
+		xiamca_write_u32_locked(ctx, XMCA_PD_PROP_VDM_REQ_PD_DR,
+					XMCA_PD_DR_DFP);
+		for (attempt = 0; attempt < 15; attempt++) {
+			msleep(40);
+			if (!xiamca_read_u32_locked(ctx,
+						    xiamca_pd_mid_prop(ctx,
+								       XMCA_PD_PROP_DATA_ROLE),
+						    &role) &&
+			    role == XMCA_PD_DR_DFP)
+				break;
+		}
+		dev_info(ctx->dev, "MiPPS: data_role=%u after DR_Swap request\n",
+			 role);
+	}
+
+	/* Commands 1..3: version, voltage, temperature queries. */
+	for (cmd = 1; cmd <= 3; cmd++) {
+		ret = xiamca_write_u32_locked(ctx,
+					      XMCA_PD_PROP_VDM_BASE + (cmd - 1),
+					      0);
+		if (ret) {
+			dev_warn(ctx->dev,
+				 "MiPPS: VDM cmd %u write failed: %d\n",
+				 cmd, ret);
+			goto out_end_verify;
+		}
+		ret = xiamca_wait_uvdm_state_locked(ctx, cmd, 15, 500);
+		if (ret)
+			goto out_end_verify;
+	}
+
+	/* Command 4: send 16-byte session seed. */
+	seed_idx = get_random_u32_below(ARRAY_SIZE(xiamca_mi_session_seeds));
+	xiamca_vdm_swap_words16(wire_buf, xiamca_mi_session_seeds[seed_idx]);
+	ret = xiamca_xfer_locked(ctx, XMCA_PD_PROP_VDM_SESSION_SEED,
+				 XMCA_OPCODE_WRITE, wire_buf, NULL,
+				 sizeof(wire_buf));
+	if (ret) {
+		dev_warn(ctx->dev, "MiPPS: SESSION_SEED write failed: %d\n",
+			 ret);
+		goto out_end_verify;
+	}
+	ret = xiamca_wait_uvdm_state_locked(ctx, 4, 120, 1000);
+	if (ret)
+		goto out_end_verify;
+
+	/* Command 5: send 16-byte random challenge and read adapter HMAC. */
+	get_random_bytes(challenge, sizeof(challenge));
+	xiamca_vdm_swap_words16(wire_buf, challenge);
+	ret = xiamca_xfer_locked(ctx, XMCA_PD_PROP_VDM_AUTH,
+				 XMCA_OPCODE_WRITE, wire_buf, NULL,
+				 sizeof(wire_buf));
+	if (ret) {
+		dev_warn(ctx->dev, "MiPPS: AUTH challenge write failed: %d\n",
+			 ret);
+		goto out_end_verify;
+	}
+	ret = xiamca_wait_uvdm_state_locked(ctx, 5, 150, 1200);
+	if (ret)
+		goto out_end_verify;
+
+	memset(wire_buf, 0, sizeof(wire_buf));
+	ret = xiamca_read_raw(ctx, XMCA_PD_PROP_VDM_AUTH, wire_buf,
+			      sizeof(wire_buf));
+	if (ret) {
+		dev_warn(ctx->dev, "MiPPS: AUTH digest read failed: %d\n", ret);
+		goto out_end_verify;
+	}
+	xiamca_vdm_swap_words16(rx_digest, wire_buf);
+
+	/* Read ADAPTER_ID (check mid-table prop and fallback candidates). */
+	if (!xiamca_read_u32_locked(ctx,
+				    xiamca_pd_mid_prop(ctx, XMCA_PD_PROP_ADAPTER_ID),
+				    &cand_id) && cand_id)
+		ctx->adapter_id = cand_id;
+
+	matched = xiamca_verify_adapter_hmac(seed_idx, challenge,
+					     ctx->adapter_id, rx_digest,
+					     full_digest);
+	if (!matched) {
+		static const u32 alt_props[] = { 0x2100e, 0x2100f, 0x2100c };
+		unsigned int k;
+
+		for (k = 0; k < ARRAY_SIZE(alt_props); k++) {
+			u32 aid = 0;
+
+			if (!xiamca_read_u32_locked(ctx, alt_props[k], &aid) &&
+			    aid && aid != ctx->adapter_id &&
+			    xiamca_verify_adapter_hmac(seed_idx, challenge, aid,
+						       rx_digest, full_digest)) {
+				ctx->adapter_id = aid;
+				matched = true;
+				break;
+			}
+		}
+	}
+
+	if (!matched) {
+		dev_warn(ctx->dev,
+			 "MiPPS: HMAC mismatch (seed=%u adapter_id=0x%08x); falling back to standard PPS\n",
+			 seed_idx, ctx->adapter_id);
+		xiamca_write_u32_locked(ctx, XMCA_PD_PROP_VDM_VERIFIED, 0);
+		goto out_end_verify;
+	}
+
+	/* Command 6: notify adapter verification succeeded. */
+	xiamca_write_u32_locked(ctx, XMCA_PD_PROP_VDM_VERIFIED, 1);
+	msleep(60);
+
+	/* Command 8: send reverse authentication digest[16..31] (best-effort). */
+	xiamca_vdm_swap_words16(wire_buf, full_digest + 16);
+	if (!xiamca_xfer_locked(ctx, XMCA_PD_PROP_VDM_REV_AUTH,
+				XMCA_OPCODE_WRITE, wire_buf, NULL,
+				sizeof(wire_buf)))
+		xiamca_wait_uvdm_state_locked(ctx, 8, 40, 500);
+
+	/* Command 7 & ADSP PD_VERIFIED=1: unlock 67W MiPPS APDO capability. */
+	xiamca_write_u32_locked(ctx, XMCA_PD_PROP_VDM_REMOVE_COMP, 1);
+	msleep(40);
+	xiamca_write_u32_locked(ctx,
+				xiamca_pd_prop(ctx, XMCA_PD_PROP_PD_VERIFIED),
+				1);
+	ctx->mi_pd_verified = true;
+
+out_end_verify:
+	xiamca_write_u32_locked(ctx, XMCA_PD_PROP_VERIFY_PROCESS, 0);
+	memzero_explicit(challenge, sizeof(challenge));
+	memzero_explicit(full_digest, sizeof(full_digest));
+	memzero_explicit(wire_buf, sizeof(wire_buf));
+
+	if (!ctx->mi_pd_verified)
+		return;
+
+	/*
+	 * Wait up to ~900 ms for the Xiaomi adapter to re-advertise its
+	 * unlocked 67W Source_Capabilities (5..11V @ 6.1A..6.7A) and refresh
+	 * the cached PDO table.
+	 */
+	for (attempt = 0; attempt < 6; attempt++) {
+		msleep(150);
+		xiamca_read_pdos_locked(ctx, real_type);
+		if (ctx->pps_max_ma >= 5500)
+			break;
+	}
+	dev_info(ctx->dev,
+		 "MiPPS: Xiaomi Turbo Charge verified (adapter_id=0x%08x): PPS %u..%u mV @ %u mA\n",
+		 ctx->adapter_id, ctx->pps_min_mv, ctx->pps_max_mv,
+		 ctx->pps_max_ma);
 }
 
 static void xiamca_log_status(struct xiaomi_mca_chg *ctx,
@@ -728,11 +1115,17 @@ static void xiamca_sync(struct xiaomi_mca_chg *ctx)
 	mutex_unlock(&ctx->state_lock);
 	xiamca_log_status(ctx, &cur);
 
-	if (!cur.online)
+	if (!cur.online) {
 		ctx->finish_5v = false;
+		ctx->finish_5v_sent = false;
+	}
 	if (!online_ok) {
 		ctx->pd_9v_tried = false;
 		ctx->pd_pdos_done = false;
+		ctx->mi_auth_tried = false;
+		ctx->mi_pd_verified = false;
+		ctx->adapter_svid = 0;
+		ctx->adapter_id = 0;
 		ctx->pd_9v_kind = XMCA_PD_9V_NONE;
 		ctx->pd_9v_ma = 0;
 		ctx->pd_prop_delta = 0;
@@ -742,10 +1135,29 @@ static void xiamca_sync(struct xiaomi_mca_chg *ctx)
 		ctx->buck_held = false;
 	}
 
-	if (cur.online && xiamca_is_pd_type(cur.real_type) &&
-	    !ctx->pd_pdos_done) {
-		ctx->pd_pdos_done = true;
-		xiamca_read_pdos_locked(ctx, cur.real_type);
+	if (cur.online && xiamca_is_pd_type(cur.real_type)) {
+		if (!ctx->pd_pdos_done) {
+			ctx->pd_pdos_done = true;
+			xiamca_read_pdos_locked(ctx, cur.real_type);
+		} else if (!ctx->buck_held && !ctx->mi_auth_tried &&
+			   ctx->adapter_svid == 0) {
+			u32 svid = 0;
+
+			if (!xiamca_read_u32_locked(ctx,
+						    xiamca_pd_prop(ctx,
+								   XMCA_PD_PROP_ADAPTER_SVID),
+						    &svid) && svid) {
+				ctx->adapter_svid = svid;
+				dev_info(ctx->dev,
+					 "PD late SVID discovered: 0x%04x\n",
+					 svid);
+			}
+		}
+
+		if (!ctx->buck_held && !ctx->mi_auth_tried &&
+		    ctx->adapter_svid == XMCA_MI_ADAPTER_SVID &&
+		    ctx->pps_max_ma < 6000)
+			xiamca_try_mi_pd_auth_locked(ctx, cur.real_type);
 	}
 
 	if (readonly_probe)
@@ -765,6 +1177,57 @@ static void xiamca_sync(struct xiaomi_mca_chg *ctx)
 	 */
 	if (ctx->buck_held)
 		goto out_unlock;
+
+	/* Check weighted dual-cell SOC while on main buck so 9V buck drops to
+	 * 5V trickle cleanly once weighted SOC reaches 95%.
+	 */
+	if (!ctx->finish_5v) {
+		static const char * const fg_names[] = {
+			"bq27z561-0",
+			"bq27z561-1",
+		};
+		static const u32 def_mah[] = { 3900, 1265 };
+		u64 weighted_sum = 0, weight_tot = 0;
+		unsigned int i;
+
+		for (i = 0; i < ARRAY_SIZE(fg_names); i++) {
+			struct power_supply *psy = power_supply_get_by_name(fg_names[i]);
+			union power_supply_propval cval = {}, dval = {};
+			u32 w = def_mah[i];
+
+			if (!psy)
+				continue;
+			if (!power_supply_get_property(psy, POWER_SUPPLY_PROP_CAPACITY,
+						       &cval) &&
+			    cval.intval >= 0 && cval.intval <= 100) {
+				if (!power_supply_get_property(psy,
+							       POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
+							       &dval) &&
+				    dval.intval >= 500000)
+					w = (u32)(dval.intval / 1000);
+				weighted_sum += (u64)cval.intval * w;
+				weight_tot += w;
+			}
+			power_supply_put(psy);
+		}
+		if (weight_tot > 0 &&
+		    (int)div64_u64(weighted_sum + weight_tot / 2, weight_tot) >=
+		    XMCA_FINISH_SOC) {
+			ctx->finish_5v = true;
+			dev_info(ctx->dev,
+				 "weighted SOC >= %d%% on main buck: switching to 5V trickle\n",
+				 XMCA_FINISH_SOC);
+		}
+	}
+
+	if (ctx->finish_5v && !ctx->finish_5v_sent &&
+	    xiamca_is_pd_type(cur.real_type) &&
+	    xiamca_vbus_is_9v(cur.vbus_uv)) {
+		ctx->finish_5v_sent = true;
+		xiamca_write_u32_locked(ctx,
+					xiamca_pd_prop(ctx, XMCA_PD_PROP_FIXED_VOLT),
+					XMCA_PD_5V_MV);
+	}
 
 	jeita_ma = xiamca_jeita_limit_ma(ctx, &t_min, &t_max);
 	if (ctx->jeita_ichg_ma != jeita_ma) {
@@ -842,7 +1305,7 @@ static void xiamca_sync(struct xiaomi_mca_chg *ctx)
 					 XMCA_9V_TARGET_MV);
 		} else {
 			u32 pps_ma = min_t(u32, ctx->pd_9v_ma,
-					   XMCA_PD_PPS_MAX_MA);
+					   XMCA_PD_PPS_BUCK_MAX_MA);
 			u32 sel = ((XMCA_9V_TARGET_MV / XMCA_PD_PPS_STEP_MV) << 16) |
 				  (pps_ma / XMCA_PD_PPS_STEP_MA);
 
@@ -860,7 +1323,7 @@ static void xiamca_sync(struct xiaomi_mca_chg *ctx)
 		}
 	} else if (enable_9v_pd && xiamca_is_pd_type(cur.real_type) &&
 		   !test_fixed_9v && ctx->pd_9v_kind == XMCA_PD_9V_PPS) {
-		u32 pps_ma = min_t(u32, ctx->pd_9v_ma, XMCA_PD_PPS_MAX_MA);
+		u32 pps_ma = min_t(u32, ctx->pd_9v_ma, XMCA_PD_PPS_BUCK_MAX_MA);
 		u32 sel = ((XMCA_9V_TARGET_MV / XMCA_PD_PPS_STEP_MV) << 16) |
 			  (pps_ma / XMCA_PD_PPS_STEP_MA);
 
@@ -914,8 +1377,8 @@ static void xiamca_unlock_active(struct xiaomi_mca_chg *ctx)
 
 /*
  * Report the cached PPS APDO range and cell temperatures for the Rust sc8541
- * state machine.  Returns -EAGAIN until a PPS APDO is available and VBUS is
- * online.
+ * state machine.  Returns -EAGAIN until a PPS APDO is available, Xiaomi 0x2717
+ * UVDM authentication (if applicable) has finished, and VBUS is online.
  */
 int xiamca_pps_get_status(u32 *pps_min_mv, u32 *pps_max_mv, u32 *pps_max_ma,
 			  u32 *vbus_uv, int *t_min, int *t_max)
@@ -941,6 +1404,17 @@ int xiamca_pps_get_status(u32 *pps_min_mv, u32 *pps_max_mv, u32 *pps_max_ma,
 		goto out;
 	}
 
+	/* If a Xiaomi 0x2717 adapter was just detected, let xiamca_sync()
+	 * complete UVDM 67W authentication before the charge pump locks buck.
+	 */
+	if (enable_mi_auth && !ctx->buck_held && !ctx->mi_auth_tried &&
+	    ctx->adapter_svid == XMCA_MI_ADAPTER_SVID &&
+	    ctx->pps_max_ma < 6000) {
+		queue_work(system_long_wq, &ctx->event_work);
+		ret = -EAGAIN;
+		goto out;
+	}
+
 	ret = xiamca_read_cell_temp(t_min, t_max);
 	if (ret) {
 		ret = -EAGAIN;
@@ -960,20 +1434,23 @@ out:
 EXPORT_SYMBOL_GPL(xiamca_pps_get_status);
 
 /*
- * Request a PPS voltage/current pair; the input is clamped to the safe range.
+ * Request a PPS voltage/current pair; clamped to the adapter's advertised
+ * APDO ceiling (up to 6500 mA for authenticated 67W Xiaomi MiPPS adapters).
  */
 int xiamca_pps_select(u32 mv, u32 ma)
 {
 	struct xiaomi_mca_chg *ctx;
-	u32 sel;
+	u32 cap_ma, sel;
 	int ret;
 
 	ctx = xiamca_lock_active();
 	if (IS_ERR(ctx))
 		return PTR_ERR(ctx);
 
-	mv = clamp(mv, 5000u, 10800u);
-	ma = clamp(ma, 1000u, 5000u);
+	cap_ma = ctx->pps_max_ma >= 1000u ?
+		 min_t(u32, ctx->pps_max_ma, XMCA_PD_PPS_CP_MAX_MA) : 5000u;
+	mv = clamp(mv, 5000u, 11000u);
+	ma = clamp(ma, 1000u, cap_ma);
 	if (readonly_probe) {
 		ret = 0;
 		goto out;
@@ -1035,8 +1512,11 @@ out:
 EXPORT_SYMBOL_GPL(xiamca_buck_hold);
 
 /*
- * Read both fuel-gauge cell voltages (mV) and the highest state of charge (%)
- * for the Rust sc8541 state machine.
+ * Read both fuel-gauge cell voltages (mV) and the capacity-weighted pack
+ * state of charge (%) for the Rust sc8541 state machine.  Using capacity
+ * weighting (base ~3900 mAh + flip ~1265 mAh) prevents the smaller flip cell
+ * from prematurely tripping the SOC cutoff around ~80% pack SOC while still
+ * enforcing strict per-cell vbat_max_mv voltage limits.
  */
 int xiamca_read_cells(u32 *vbat_min_mv, u32 *vbat_max_mv, int *soc_max)
 {
@@ -1044,9 +1524,11 @@ int xiamca_read_cells(u32 *vbat_min_mv, u32 *vbat_max_mv, int *soc_max)
 		"bq27z561-0",
 		"bq27z561-1",
 	};
+	static const u32 def_mah[] = { 3900, 1265 };
 	struct xiaomi_mca_chg *ctx;
 	u32 vmin = U32_MAX, vmax = 0;
-	int soc_max_val = 0;
+	u64 weighted_soc_sum = 0, weight_total = 0;
+	int soc_max_raw = 0, soc_report = 0;
 	bool got = false;
 	unsigned int i;
 	int ret = 0;
@@ -1060,8 +1542,8 @@ int xiamca_read_cells(u32 *vbat_min_mv, u32 *vbat_max_mv, int *soc_max)
 
 	for (i = 0; i < ARRAY_SIZE(names); i++) {
 		struct power_supply *psy;
-		union power_supply_propval vval = {}, cval = {};
-		u32 mv;
+		union power_supply_propval vval = {}, cval = {}, dval = {};
+		u32 mv, weight = def_mah[i];
 
 		psy = power_supply_get_by_name(names[i]);
 		if (!psy)
@@ -1073,6 +1555,12 @@ int xiamca_read_cells(u32 *vbat_min_mv, u32 *vbat_max_mv, int *soc_max)
 			ret = power_supply_get_property(psy,
 							POWER_SUPPLY_PROP_CAPACITY,
 							&cval);
+		if (!ret &&
+		    !power_supply_get_property(psy,
+					       POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
+					       &dval) &&
+		    dval.intval >= 500000)
+			weight = (u32)(dval.intval / 1000);
 		power_supply_put(psy);
 		if (ret || vval.intval <= 0)
 			continue;
@@ -1081,12 +1569,16 @@ int xiamca_read_cells(u32 *vbat_min_mv, u32 *vbat_max_mv, int *soc_max)
 		if (!got) {
 			vmin = mv;
 			vmax = mv;
-			soc_max_val = cval.intval;
+			soc_max_raw = cval.intval;
 			got = true;
 		} else {
 			vmin = min(vmin, mv);
 			vmax = max(vmax, mv);
-			soc_max_val = max(soc_max_val, cval.intval);
+			soc_max_raw = max(soc_max_raw, cval.intval);
+		}
+		if (cval.intval >= 0 && cval.intval <= 100) {
+			weighted_soc_sum += (u64)cval.intval * weight;
+			weight_total += weight;
 		}
 	}
 
@@ -1095,17 +1587,20 @@ int xiamca_read_cells(u32 *vbat_min_mv, u32 *vbat_max_mv, int *soc_max)
 		goto out;
 	}
 
+	soc_report = weight_total > 0 ?
+		     (int)div64_u64(weighted_soc_sum + weight_total / 2,
+				    weight_total) :
+		     soc_max_raw;
+
 	*vbat_min_mv = vmin;
 	*vbat_max_mv = vmax;
-	*soc_max = soc_max_val;
-	/* Use the same sample as SC8541, even if SOC bounces on release.
-	 * Never change the active pump contract here. buck_hold(false)
-	 * requests 5 V after the pump has stopped.
-	 */
-	if (ctx->buck_held && soc_max_val >= XMCA_FINISH_SOC && !ctx->finish_5v) {
+	*soc_max = soc_report;
+	/* Only inhibit 9V main-buck handoff once weighted pack SOC >= 95%. */
+	if (ctx->buck_held && soc_report >= XMCA_FINISH_SOC && !ctx->finish_5v) {
 		ctx->finish_5v = true;
-		dev_info(ctx->dev, "SOC %d%%: inhibit 9V after pump release until unplug\n",
-			 soc_max_val);
+		dev_info(ctx->dev,
+			 "weighted SOC %d%% (cell max %d%%): inhibit 9V after pump release\n",
+			 soc_report, soc_max_raw);
 	}
 	ret = 0;
 out:
@@ -1380,8 +1875,8 @@ static int xiamca_probe(struct auxiliary_device *auxdev,
 	if (!of_machine_is_compatible("xiaomi,bixi"))
 		return -ENODEV;
 
-	max_icl_ma = clamp(max_icl_ma, 500u, 2000u);
-	max_ichg_ma = clamp(max_ichg_ma, 500u, 2500u);
+	max_icl_ma = clamp(max_icl_ma, 500u, 2200u);
+	max_ichg_ma = clamp(max_ichg_ma, 500u, 2800u);
 
 	ctx = devm_kzalloc(dev, sizeof(*ctx), GFP_KERNEL);
 	if (!ctx)

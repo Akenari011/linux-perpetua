@@ -173,16 +173,17 @@ const CP_VBUS_WINDOW_HIGH_MV: u32 = 280;
 
 /// Runtime clamp for the `target_ibus_ma` module parameter.
 const TARGET_IBUS_MIN_MA: u32 = 1500;
-const TARGET_IBUS_MAX_MA: u32 = 5000;
+const TARGET_IBUS_MAX_MA: u32 = 6200;
 /// Maximum PPS current requested from the adapter once the charge path is
-/// closed (single pump hardware OCP is 4000 mA; dual parallel pumps share load).
+/// closed (single pump hardware OCP is 4000 mA; dual parallel pumps share load
+/// at ~3100 mA each for 67W Mi Turbo Charge).
 const PPS_REQ_SINGLE_MAX_MA: u32 = 3500;
-const PPS_REQ_DUAL_MAX_MA: u32 = 5000;
+const PPS_REQ_DUAL_MAX_MA: u32 = 6200;
 /// PPS capability and voltage limits.
 const PPS_MIN_VOLTAGE_MV: u32 = 9000;
 const PPS_MIN_CURRENT_MA: u32 = 2000;
 const PPS_LOOP_FLOOR_MV: u32 = 7000;
-const PPS_CEIL_MV: u32 = 10600;
+const PPS_CEIL_MV: u32 = 10800;
 const PPS_STEP_MV: u32 = 20;
 /// Initial PPS voltage headroom above twice the pump VBAT reading.
 const PPS_START_OFFSET_MV: u32 = 200;
@@ -193,18 +194,58 @@ const PPS_LOOP_FAST_ERR_MA: u32 = 800;
 
 /// Cell voltage, state of charge and temperature limits (temperatures are in 0.1 C).
 const CELL_VBAT_MIN_MV: u32 = 3300;
-const CELL_VBAT_CV_HOLD_MV: u32 = 4490;
-const CELL_VBAT_CV_TAPER_MV: u32 = 4515;
-const CELL_VBAT_MAX_MV: u32 = 4515;
-const CELL_VBAT_STOP_MV: u32 = 4535;
-const CELL_SOC_MAX: i32 = 90;
+const CELL_VBAT_DUAL_ENTER_MAX_MV: u32 = 4460;
+const CELL_VBAT_DUAL_EXIT_MV: u32 = 4485;
+const CELL_VBAT_CV_HOLD_MV: u32 = 4505;
+const CELL_VBAT_CV_TAPER_MV: u32 = 4520;
+const CELL_VBAT_CV_FAST_TAPER_MV: u32 = 4532;
+const CELL_VBAT_MAX_MV: u32 = 4500;
+const CELL_VBAT_STOP_MV: u32 = 4540;
+const CELL_SOC_START_MAX: i32 = 91;
+const CELL_SOC_MAX: i32 = 93;
 const CELL_TEMP_MIN: i32 = 130;
 const CELL_TEMP_MAX: i32 = 450;
+
+/// Single-pump CV taper handoff threshold to 9V main buck.
+const CP_TAPER_MIN_IBUS_MA: u32 = 1100;
+const CP_TAPER_LOW_IBUS_TICKS: u32 = 3;
 
 /// Pump VBUS and die temperature limits.
 const CP_VBUS_MIN_MV: u32 = 6500;
 const CP_VBUS_MAX_MV: u32 = 11500;
+const CP_TDIE_SOFT_LIMIT_C: u16 = 82;
 const CP_TDIE_MAX_C: u16 = 90;
+
+/// Multi-stage FFC step-down IBUS ceiling (mA) modelled after vendor
+/// `mca_strategy_quickchg` so dual pumps step down smoothly into single-pump CV
+/// (~24W -> ~15W) instead of abruptly dropping to 10W at ~80% SOC.
+fn compute_stage_ibus_cap_ma(vbat_max_mv: u32, cell_t_max: i32, max_tdie_c: u16) -> u32 {
+    let mut cap = if vbat_max_mv < 4250 {
+        6200
+    } else if vbat_max_mv < 4360 {
+        5200
+    } else if vbat_max_mv < 4440 {
+        4000
+    } else if vbat_max_mv < CELL_VBAT_DUAL_EXIT_MV {
+        3200
+    } else if vbat_max_mv < 4515 {
+        2500
+    } else {
+        1800
+    };
+
+    if cell_t_max >= 430 {
+        cap = cap.min(3200);
+    } else if cell_t_max >= 415 {
+        cap = cap.min(4500);
+    }
+
+    if max_tdie_c >= CP_TDIE_SOFT_LIMIT_C {
+        cap = cap.min(3500);
+    }
+
+    cap
+}
 
 /// A read-modify-write update of one register field.
 #[derive(Clone, Copy)]
@@ -658,6 +699,8 @@ struct CpControl {
     slave_busucp_enabled: bool,
     /// Remaining ticks before another slave start attempt is allowed.
     slave_cooldown_ticks: u32,
+    /// Consecutive CV-taper ticks with total IBUS below `CP_TAPER_MIN_IBUS_MA`.
+    taper_low_ibus_ticks: u32,
     /// Last requested PPS voltage (mV).
     v_req_mv: u32,
     /// Loop tick counter used to pace telemetry logs.
@@ -678,6 +721,7 @@ impl CpControl {
             slave_active: false,
             slave_busucp_enabled: true,
             slave_cooldown_ticks: 0,
+            taper_low_ibus_ticks: 0,
             v_req_mv: 0,
             ticks: 0,
             cooldown_ticks: 0,
@@ -735,10 +779,10 @@ fn check_admission() -> Result<Admission, &'static str> {
         return Err("vbat_min < 3300 mV");
     }
     if cells.vbat_max_mv > CELL_VBAT_MAX_MV {
-        return Err("vbat_max > 4515 mV");
+        return Err("vbat_max > 4500 mV");
     }
-    if cells.soc_max >= CELL_SOC_MAX {
-        return Err("soc_max >= 90%");
+    if cells.soc_max >= CELL_SOC_START_MAX {
+        return Err("weighted soc >= 91%");
     }
 
     if pps.t_min < CELL_TEMP_MIN {
@@ -982,6 +1026,7 @@ fn stop_cp<Ctx: DeviceContext>(dev: &i2c::I2cClient<Ctx>, ctrl: &mut CpControl, 
     let was_active = ctrl.active;
     ctrl.active = false;
     ctrl.slave_cooldown_ticks = 0;
+    ctrl.taper_low_ibus_ticks = 0;
     ctrl.v_req_mv = 0;
     ctrl.last_idle_reason = "";
     ctrl.cooldown_ticks = CP_RESTART_COOLDOWN_TICKS;
@@ -1374,6 +1419,7 @@ fn start_cp<Ctx: DeviceContext>(
         .min(adm.pps.max_ma.min(PPS_REQ_SINGLE_MAX_MA));
 
     ctrl.active = true;
+    ctrl.taper_low_ibus_ticks = 0;
     ctrl.v_req_mv = v_req;
     ctrl.ticks = 0;
     ctrl.last_idle_reason = "";
@@ -1409,8 +1455,8 @@ fn start_cp<Ctx: DeviceContext>(
 }
 
 /// Active-state one-second control tick: verify all safety conditions and
-/// steer the PPS voltage with CV-priority tapering and optional dual-pump
-/// slave sharing.
+/// steer the PPS voltage with multi-stage FFC step-down, smooth dual->single
+/// pump transition and fine CV tapering before handing off to 9V main buck.
 fn active_tick<Ctx: DeviceContext>(
     dev: &i2c::I2cClient<Ctx>,
     ctrl: &mut CpControl,
@@ -1433,10 +1479,10 @@ fn active_tick<Ctx: DeviceContext>(
         .map_err(|_| "fault 0x19 read failed")?;
 
     if cells.vbat_max_mv >= CELL_VBAT_STOP_MV {
-        return Err("vbat_max >= 4535 mV");
+        return Err("vbat_max >= 4540 mV");
     }
     if cells.soc_max >= CELL_SOC_MAX {
-        return Err("soc_max >= 90%");
+        return Err("weighted soc >= 93%, handoff to 9V main buck");
     }
     if pps.t_min < CELL_TEMP_MIN {
         return Err("cell temp < 13 C");
@@ -1471,6 +1517,7 @@ fn active_tick<Ctx: DeviceContext>(
     let target_param = module_parameters::target_ibus_ma
         .value()
         .clamp(TARGET_IBUS_MIN_MA, TARGET_IBUS_MAX_MA);
+    let pre_stage_cap = compute_stage_ibus_cap_ma(cells.vbat_max_mv, pps.t_max, telemetry.tdie_c);
     let slave_opt = get_slave();
     let mut slave_telemetry: Option<Telemetry> = None;
     let mut slave_f18 = 0u8;
@@ -1488,6 +1535,19 @@ fn active_tick<Ctx: DeviceContext>(
                 ctrl.slave_active = false;
                 ctrl.slave_busucp_enabled = true;
             }
+        } else if cells.vbat_max_mv >= CELL_VBAT_DUAL_EXIT_MV
+            || pre_stage_cap <= CP_DUAL_MIN_TARGET_MA
+        {
+            // Step down from dual parallel pumps to single master pump (~24W)
+            // so the master pump carries the full ~2500 mA -> 1400 mA CV load
+            // without tripping per-pump BUSUCP under-current protection.
+            if let Some(slave) = slave_opt.as_ref() {
+                disable_slave(dev, slave, ctrl, "CV taper single-pump stage");
+            } else {
+                ctrl.slave_active = false;
+                ctrl.slave_busucp_enabled = true;
+            }
+            ctrl.slave_cooldown_ticks = CP_SLAVE_RETRY_COOLDOWN_TICKS;
         } else if let Some(slave) = slave_opt.as_ref() {
             let s_res = (|| -> Result<(Telemetry, u8, u8, u8)> {
                 Ok((
@@ -1554,11 +1614,11 @@ fn active_tick<Ctx: DeviceContext>(
         }
     } else if enable_dual
         && ctrl.slave_cooldown_ticks == 0
-        && cells.vbat_max_mv < CELL_VBAT_CV_HOLD_MV
+        && cells.vbat_max_mv < CELL_VBAT_DUAL_ENTER_MAX_MV
         && telemetry.ibus_ma >= CP_DUAL_MASTER_MIN_IBUS_MA
     {
-        let single_target = target_param.min(pps.max_ma.min(PPS_REQ_SINGLE_MAX_MA));
-        if single_target > CP_DUAL_MIN_TARGET_MA {
+        let desired_target = target_param.min(pps.max_ma).min(pre_stage_cap);
+        if desired_target > CP_DUAL_MIN_TARGET_MA {
             if let Some(slave) = slave_opt.as_ref() {
                 try_enable_slave(dev, slave, ctrl);
                 if ctrl.slave_active {
@@ -1570,26 +1630,41 @@ fn active_tick<Ctx: DeviceContext>(
         }
     }
 
+    let slave_ibus_ma = slave_telemetry.as_ref().map(|t| t.ibus_ma).unwrap_or(0);
+    let slave_tdie_c = slave_telemetry.as_ref().map(|t| t.tdie_c).unwrap_or(0);
+    let max_tdie_c = telemetry.tdie_c.max(slave_tdie_c);
+    let stage_cap_ma = compute_stage_ibus_cap_ma(cells.vbat_max_mv, pps.t_max, max_tdie_c);
+
     let pps_ma = if ctrl.slave_active {
         pps.max_ma.min(PPS_REQ_DUAL_MAX_MA)
     } else {
         pps.max_ma.min(PPS_REQ_SINGLE_MAX_MA)
     };
-    let target_ma = target_param.min(pps_ma);
-    let slave_ibus_ma = slave_telemetry.as_ref().map(|t| t.ibus_ma).unwrap_or(0);
-    let slave_tdie_c = slave_telemetry.as_ref().map(|t| t.tdie_c).unwrap_or(0);
+    let target_ma = target_param.min(pps_ma).min(stage_cap_ma);
     let total_ibus =
         telemetry
             .ibus_ma
             .saturating_add(if ctrl.slave_active { slave_ibus_ma } else { 0 });
 
+    if cells.vbat_max_mv >= CELL_VBAT_CV_HOLD_MV && total_ibus < CP_TAPER_MIN_IBUS_MA {
+        ctrl.taper_low_ibus_ticks += 1;
+        if ctrl.taper_low_ibus_ticks >= CP_TAPER_LOW_IBUS_TICKS {
+            return Err("CV taper complete (<1100 mA), handoff to 9V main buck");
+        }
+    } else {
+        ctrl.taper_low_ibus_ticks = 0;
+    }
+
     let mut v_req = ctrl.v_req_mv;
-    // CV priority over CC for silicon-carbon cells.
-    if cells.vbat_max_mv >= CELL_VBAT_CV_TAPER_MV {
+    // Smooth CV priority over CC for silicon-carbon cells: 20 mV fine step in
+    // normal CV taper (4520..4531 mV), 40 mV step only near the 4540 mV guard.
+    if cells.vbat_max_mv >= CELL_VBAT_CV_FAST_TAPER_MV {
         v_req = v_req.saturating_sub(PPS_LOOP_STEP_MV);
+    } else if cells.vbat_max_mv >= CELL_VBAT_CV_TAPER_MV {
+        v_req = v_req.saturating_sub(PPS_STEP_MV);
     } else if cells.vbat_max_mv >= CELL_VBAT_CV_HOLD_MV {
         if total_ibus > target_ma {
-            v_req = v_req.saturating_sub(PPS_LOOP_STEP_MV);
+            v_req = v_req.saturating_sub(PPS_STEP_MV);
         }
     } else if total_ibus < target_ma {
         let step = if target_ma - total_ibus > PPS_LOOP_FAST_ERR_MA {
@@ -1616,7 +1691,7 @@ fn active_tick<Ctx: DeviceContext>(
     if ctrl.ticks % CP_TELEMETRY_INTERVAL_TICKS == 0 {
         dev_info!(
             dev.as_ref(),
-            "SC8541: CP telemetry: PPS {} mV / {} mA (range {}..{} mV, max {} mA), VBUS={} mV (ADSP {} uV), IBUS={} mA (M={} + S={}, target {}, dual={}), VBAT(adc)={} mV, IBAT={} mA, M_TDIE={} C / S_TDIE={} C, cells {}..{} mV, SOC={}%, temp {}..{} (0.1C), faults M 0x18=0x{:02x} 0x19=0x{:02x} S 0x18=0x{:02x} 0x19=0x{:02x}\n",
+            "SC8541: CP telemetry: PPS {} mV / {} mA (range {}..{} mV, max {} mA), VBUS={} mV (ADSP {} uV), IBUS={} mA (M={} + S={}, target {}, stage_cap {}, dual={}), VBAT(adc)={} mV, IBAT={} mA, M_TDIE={} C / S_TDIE={} C, cells {}..{} mV, weighted_SOC={}%, temp {}..{} (0.1C), faults M 0x18=0x{:02x} 0x19=0x{:02x} S 0x18=0x{:02x} 0x19=0x{:02x}\n",
             v_req,
             pps_ma,
             pps.min_mv,
@@ -1628,6 +1703,7 @@ fn active_tick<Ctx: DeviceContext>(
             telemetry.ibus_ma,
             if ctrl.slave_active { slave_ibus_ma } else { 0 },
             target_ma,
+            stage_cap_ma,
             ctrl.slave_active,
             telemetry.vbat_mv,
             telemetry.ibat_ma,
@@ -1881,8 +1957,8 @@ kernel::prelude::module! {
             description: "Enable dual-pump parallel operation with slave 0x6c (0 = single pump, 1 = dual pump)",
         },
         target_ibus_ma: u32 {
-            default: 4500,
-            description: "Target pump input current in mA for the closed loop (clamped to 1500..5000)",
+            default: 6200,
+            description: "Target pump input current in mA for the closed loop (clamped to 1500..6200, capped by adapter PPS APDO)",
         },
         cp_addr: u16 {
             default: 0x6a,
