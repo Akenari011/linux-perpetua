@@ -198,14 +198,22 @@ const PPS_LOOP_FAST_ERR_MA: u32 = 800;
 /// - stock `ffc_fv = <4580>` (18..48 C), `ffc_volt_para` final target = `4573 mV`
 /// - stock `multi_ibus_th = <2000 1700 600>`, `cp_switch_pmic_th = <1460>` (IBAT ~= 750..850 mA IBUS)
 const CELL_VBAT_MIN_MV: u32 = 3300;
-const CELL_VBAT_DUAL_ENTER_MAX_MV: u32 = 4530;
-const CELL_VBAT_DUAL_EXIT_MV: u32 = 4552;
-const CELL_VBAT_CV_HOLD_MV: u32 = 4563;
-const CELL_VBAT_CV_TAPER_MV: u32 = 4572;
-const CELL_VBAT_CV_FAST_TAPER_MV: u32 = 4578;
+const CELL_VBAT_SLOW_RAMP_MV: u32 = 4480;
+const CELL_VBAT_DUAL_ENTER_MAX_MV: u32 = 4525;
+const CELL_VBAT_DUAL_EXIT_MV: u32 = 4548;
+const CELL_VBAT_CV_HOLD_MV: u32 = 4555;
+const CELL_VBAT_CV_TAPER_MV: u32 = 4568;
+const CELL_VBAT_CV_FAST_TAPER_MV: u32 = 4576;
 const CELL_VBAT_COOL_CV_TAPER_MV: u32 = 4545;
-const CELL_VBAT_MAX_MV: u32 = 4555;
-const CELL_VBAT_STOP_MV: u32 = 4585;
+const CELL_VBAT_MAX_MV: u32 = 4560;
+const CELL_VBAT_STOP_MV: u32 = 4586;
+const CELL_VBAT_HARD_STOP_MV: u32 = 4605;
+const ADC_VBAT_SLOW_RAMP_MV: u32 = 4530;
+const ADC_VBAT_CV_HOLD_MV: u32 = 4592;
+const ADC_VBAT_CV_TAPER_MV: u32 = 4604;
+const ADC_VBAT_CV_FAST_TAPER_MV: u32 = 4616;
+const ADC_VBAT_HARD_STOP_MV: u32 = 4660;
+const CP_OVP_GUARD_TICKS: u32 = 3;
 const CELL_SOC_START_MAX: i32 = 92;
 const CELL_SOC_MAX: i32 = 94;
 const CELL_TEMP_MIN: i32 = 130;
@@ -721,6 +729,8 @@ struct CpControl {
     slave_cooldown_ticks: u32,
     /// Consecutive CV-taper ticks with total IBUS below `CP_TAPER_MIN_IBUS_MA`.
     taper_low_ibus_ticks: u32,
+    /// Consecutive ticks above soft `CELL_VBAT_STOP_MV` while fast-tapering.
+    ovp_guard_ticks: u32,
     /// Last requested PPS voltage (mV).
     v_req_mv: u32,
     /// Loop tick counter used to pace telemetry logs.
@@ -742,6 +752,7 @@ impl CpControl {
             slave_busucp_enabled: true,
             slave_cooldown_ticks: 0,
             taper_low_ibus_ticks: 0,
+            ovp_guard_ticks: 0,
             v_req_mv: 0,
             ticks: 0,
             cooldown_ticks: 0,
@@ -1498,8 +1509,16 @@ fn active_tick<Ctx: DeviceContext>(
         .smbus_read_byte_data(REG_FAULT_19)
         .map_err(|_| "fault 0x19 read failed")?;
 
+    if cells.vbat_max_mv >= CELL_VBAT_HARD_STOP_MV || telemetry.vbat_mv >= ADC_VBAT_HARD_STOP_MV {
+        return Err("vbat_max >= 4605 mV hard guard");
+    }
     if cells.vbat_max_mv >= CELL_VBAT_STOP_MV {
-        return Err("vbat_max >= 4585 mV");
+        ctrl.ovp_guard_ticks += 1;
+        if ctrl.ovp_guard_ticks >= CP_OVP_GUARD_TICKS {
+            return Err("vbat_max >= 4586 mV sustained");
+        }
+    } else {
+        ctrl.ovp_guard_ticks = 0;
     }
     if cells.soc_max >= CELL_SOC_MAX {
         return Err("weighted soc >= 94%, handoff to 9V main buck");
@@ -1561,6 +1580,7 @@ fn active_tick<Ctx: DeviceContext>(
                 ctrl.slave_busucp_enabled = true;
             }
         } else if cells.vbat_max_mv >= CELL_VBAT_DUAL_EXIT_MV
+            || telemetry.vbat_mv >= ADC_VBAT_CV_HOLD_MV
             || pre_stage_cap <= CP_DUAL_MIN_TARGET_MA
         {
             // Step down from dual parallel pumps to single master pump (~24W)
@@ -1640,6 +1660,7 @@ fn active_tick<Ctx: DeviceContext>(
     } else if enable_dual
         && ctrl.slave_cooldown_ticks == 0
         && cells.vbat_max_mv < CELL_VBAT_DUAL_ENTER_MAX_MV
+        && telemetry.vbat_mv < ADC_VBAT_CV_HOLD_MV
         && telemetry.ibus_ma >= CP_DUAL_MASTER_MIN_IBUS_MA
     {
         let desired_target = target_param.min(pps.max_ma).min(pre_stage_cap);
@@ -1683,7 +1704,9 @@ fn active_tick<Ctx: DeviceContext>(
         CELL_VBAT_CV_TAPER_MV
     };
 
-    if cells.vbat_max_mv >= cv_hold_mv && total_ibus < CP_TAPER_MIN_IBUS_MA {
+    if (cells.vbat_max_mv >= cv_hold_mv || telemetry.vbat_mv >= ADC_VBAT_CV_HOLD_MV)
+        && total_ibus < CP_TAPER_MIN_IBUS_MA
+    {
         ctrl.taper_low_ibus_ticks += 1;
         if ctrl.taper_low_ibus_ticks >= CP_TAPER_LOW_IBUS_TICKS {
             return Err("CV taper complete (<850 mA), handoff to 9V main buck");
@@ -1693,22 +1716,34 @@ fn active_tick<Ctx: DeviceContext>(
     }
 
     let mut v_req = ctrl.v_req_mv;
-    // Smooth CV priority over CC aligned with stock `ffc_fv = 4580 mV` (`4573 mV` final tier).
-    if cells.vbat_max_mv >= CELL_VBAT_CV_FAST_TAPER_MV {
+    // Lead-compensated CV control: combine zero-latency SC8541 VBAT(adc) with
+    // fuel-gauge cell voltage and pace high-voltage (>4.48V) steps to +20 mV
+    // every 2 s so the 1.5 s bq27z561 gauge latency never overshoots 4586 mV.
+    if cells.vbat_max_mv >= CELL_VBAT_CV_FAST_TAPER_MV
+        || telemetry.vbat_mv >= ADC_VBAT_CV_FAST_TAPER_MV
+    {
         v_req = v_req.saturating_sub(PPS_LOOP_STEP_MV);
-    } else if cells.vbat_max_mv >= cv_taper_mv {
+    } else if cells.vbat_max_mv >= cv_taper_mv || telemetry.vbat_mv >= ADC_VBAT_CV_TAPER_MV {
         v_req = v_req.saturating_sub(PPS_STEP_MV);
-    } else if cells.vbat_max_mv >= cv_hold_mv {
+    } else if cells.vbat_max_mv >= cv_hold_mv || telemetry.vbat_mv >= ADC_VBAT_CV_HOLD_MV {
         if total_ibus > target_ma {
             v_req = v_req.saturating_sub(PPS_STEP_MV);
         }
     } else if total_ibus < target_ma {
-        let step = if target_ma - total_ibus > PPS_LOOP_FAST_ERR_MA {
-            PPS_LOOP_FAST_STEP_MV
+        if cells.vbat_max_mv >= CELL_VBAT_SLOW_RAMP_MV
+            || telemetry.vbat_mv >= ADC_VBAT_SLOW_RAMP_MV
+        {
+            if ctrl.ticks % 2 == 0 {
+                v_req = v_req.saturating_add(PPS_STEP_MV);
+            }
         } else {
-            PPS_LOOP_STEP_MV
-        };
-        v_req = v_req.saturating_add(step);
+            let step = if target_ma - total_ibus > PPS_LOOP_FAST_ERR_MA {
+                PPS_LOOP_FAST_STEP_MV
+            } else {
+                PPS_LOOP_STEP_MV
+            };
+            v_req = v_req.saturating_add(step);
+        }
     } else if total_ibus > target_ma {
         let step = if total_ibus - target_ma > PPS_LOOP_FAST_ERR_MA {
             PPS_LOOP_FAST_STEP_MV
