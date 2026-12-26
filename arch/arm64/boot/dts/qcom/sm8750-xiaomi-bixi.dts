@@ -10,10 +10,12 @@
 #include <dt-bindings/input/linux-event-codes.h>
 #include <dt-bindings/interrupt-controller/arm-gic.h>
 #include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/media/video-interfaces.h>
 #include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
 #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
 #include <dt-bindings/spmi/spmi.h>
 #include "sm8750.dtsi"
+#include "pm8010.dtsi"
 #include "pm8550.dtsi"
 #include "pmih0108.dtsi"
 #include "pmk8550.dtsi"
@@ -421,6 +423,14 @@
 			regulator-max-microvolt = <2504000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
+
+		/* Stock pm_humu_bob2 (bobb2): camera PM8010m parent rail. */
+		vreg_bob2: bob2 {
+			regulator-name = "vreg_bob2";
+			regulator-min-microvolt = <2704000>;
+			regulator-max-microvolt = <3296000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
 	};
 
 	regulators-1 {
@@ -553,6 +563,49 @@
 			regulator-max-microvolt = <1864000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 			regulator-always-on;
+		};
+	};
+
+	/* Stock pm8010_m (ldom2/4/5/6): ultrawide S5KJN5 camera rails. */
+	regulators-7 {
+		compatible = "qcom,pm8010-rpmh-regulators";
+		qcom,pmic-id = "m";
+
+		vdd-l1-l2-supply = <&vreg_s7i_1p2>;
+		vdd-l3-l4-supply = <&vreg_bob2>;
+		vdd-l5-supply = <&vreg_bob2>;
+		vdd-l6-supply = <&vreg_bob2>;
+		vdd-l7-supply = <&vreg_bob2>;
+
+		vreg_l2m_1p056: ldo2 {
+			regulator-name = "vreg_l2m_1p056";
+			regulator-min-microvolt = <1056000>;
+			regulator-max-microvolt = <1056000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-allow-set-load;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
+						   RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l4m_2p8: ldo4 {
+			regulator-name = "vreg_l4m_2p8";
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <2800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l5m_1p8: ldo5 {
+			regulator-name = "vreg_l5m_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l6m_2p2: ldo6 {
+			regulator-name = "vreg_l6m_2p2";
+			regulator-min-microvolt = <2200000>;
+			regulator-max-microvolt = <2200000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
 	};
 };
@@ -774,6 +827,39 @@
 	reg = <0x0 0x9ee00000 0x0 0x4580000>;
 };
 
+&camss {
+	status = "okay";
+};
+
+&camss_csiphy2_in_port {
+	camss_csiphy2_inep: endpoint {
+		data-lanes = <1 2 3 4>;
+		remote-endpoint = <&csiphy2_out_ep>;
+	};
+};
+
+&csiphy2 {
+	vdda-0p9-supply = <&vreg_l3i_0p88>;
+	vdda-1p2-supply = <&vreg_l3g_1p2>;
+
+	status = "okay";
+};
+
+&csiphy2_in_port {
+	csiphy2_in_ep: endpoint {
+		bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
+		clock-lanes = <0>;
+		data-lanes = <1 2 3 4>;
+		remote-endpoint = <&cam_uw_ep>;
+	};
+};
+
+&csiphy2_out_port {
+	csiphy2_out_ep: endpoint {
+		remote-endpoint = <&camss_csiphy2_inep>;
+	};
+};
+
 &gpi_dma1 {
 	status = "okay";
 };
@@ -829,6 +915,55 @@
 	fuel_gauge_slave: fuel-gauge@55 {
 		compatible = "ti,bq27z561";
 		reg = <0x55>;
+	};
+};
+
+&i2c8 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	/*
+	 * Ultrawide camera (slot 2, Samsung S5KJN5) on QUPv3 SE8 into CSIPHY2.
+	 * Stock DTS declares reg = <0x3d> and omits the MIPI PHY mode; default
+	 * to reg = <0x3d> and 4-lane D-PHY (1248 MHz link frequency) pending
+	 * read-only on-device inspection of /odm/lib64/camera to verify the
+	 * 7-bit I2C address (0x3d / 0x10 / 0x2d) and D-PHY 4-lane vs C-PHY
+	 * 3-trio (998.4 MHz) wiring.
+	 */
+	camera@3d {
+		compatible = "samsung,s5kjn5";
+		reg = <0x3d>;
+
+		/* CAMUW_MCLK2 on gpio91, 19.2 MHz */
+		clocks = <&cambistmclkcc CAM_BIST_MCLK_CC_MCLK2_CLK>;
+		assigned-clocks = <&cambistmclkcc CAM_BIST_MCLK_CC_MCLK2_CLK>;
+		assigned-clock-rates = <19200000>;
+
+		/* CAMUW_RESET2 */
+		reset-gpios = <&tlmm 3 GPIO_ACTIVE_LOW>;
+
+		/* 1.8 V I/O operation: vddio1p2-supply intentionally omitted. */
+		vddio-supply = <&vreg_l5m_1p8>;
+		vddd-supply = <&vreg_l2m_1p056>;
+		vddm-supply = <&vreg_l2m_1p056>;
+		vdda-supply = <&vreg_l6m_2p2>;
+		afvdd-supply = <&vreg_l4m_2p8>;
+
+		/* Stock yaw = 180 (back), pitch = 0, roll = 90 */
+		orientation = <1>;
+		rotation = <90>;
+
+		pinctrl-0 = <&cam2_default>, <&cam_uw_rst2_default>;
+		pinctrl-names = "default";
+
+		port {
+			cam_uw_ep: endpoint {
+				bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <1248000000>;
+				remote-endpoint = <&csiphy2_in_ep>;
+			};
+		};
 	};
 };
 
@@ -1132,6 +1267,13 @@
 
 &tlmm {
 	gpio-reserved-ranges = <36 4>, <48 4>, <74 1>;
+
+	cam_uw_rst2_default: cam-uw-rst2-default-state {
+		pins = "gpio3";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
 
 	fingerprint_reset_default: fingerprint-reset-default-state {
 		pins = "gpio111";
