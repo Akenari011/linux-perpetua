@@ -875,6 +875,7 @@
 
 		cirrus,asp-sdout-hiz = <3>;
 		cirrus,bst-ipk-ma = <4000>;
+		cirrus,firmware-uid = "xiaomi-bixi";
 		cirrus,gpio2-src-sel = <4>;
 		cirrus,low-pwr-mode-standby;
 		cirrus,vpbr-atk-rate = <0>;
@@ -901,6 +902,7 @@
 
 		cirrus,asp-sdout-hiz = <3>;
 		cirrus,bst-ipk-ma = <4000>;
+		cirrus,firmware-uid = "xiaomi-bixi";
 		cirrus,low-pwr-mode-standby;
 		cirrus,vpbr-atk-rate = <0>;
 		cirrus,vpbr-atk-vol = <5>;
@@ -926,6 +928,7 @@
 
 		cirrus,asp-sdout-hiz = <3>;
 		cirrus,bst-ipk-ma = <4000>;
+		cirrus,firmware-uid = "xiaomi-bixi";
 		cirrus,gpio2-src-sel = <4>;
 		cirrus,low-pwr-mode-standby;
 		cirrus,vpbr-atk-rate = <0>;
