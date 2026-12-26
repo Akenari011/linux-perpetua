@@ -75,6 +75,7 @@
 #define XMCA_PD_PPS_STEP_MA		50
 #define XMCA_PD_PPS_MAX_MA		2000
 #define XMCA_PD_5V_MV			5000
+#define XMCA_FINISH_SOC			90 /* SC8541 CELL_SOC_MAX */
 
 #define XMCA_VBUS_ONLINE_MIN_UV	4200000
 #define XMCA_9V_VBUS_MIN_UV		8400000
@@ -153,6 +154,7 @@ struct xiaomi_mca_chg {
 	u32 pps_max_mv;
 	u32 pps_max_ma;
 	bool buck_held;
+	bool finish_5v;
 	u32 jeita_ichg_ma;
 	bool logged_once;
 	struct xiaomi_mca_status st;
@@ -726,6 +728,8 @@ static void xiamca_sync(struct xiaomi_mca_chg *ctx)
 	mutex_unlock(&ctx->state_lock);
 	xiamca_log_status(ctx, &cur);
 
+	if (!cur.online)
+		ctx->finish_5v = false;
 	if (!online_ok) {
 		ctx->pd_9v_tried = false;
 		ctx->pd_pdos_done = false;
@@ -785,7 +789,7 @@ static void xiamca_sync(struct xiaomi_mca_chg *ctx)
 	ichg_ma = min(max_ichg_ma, XMCA_5V_ICHG_MAX_MA);
 	ichg_ma = min(ichg_ma, jeita_ma);
 
-	if (enable_9v_pd && xiamca_is_pd_type(cur.real_type) &&
+	if (!ctx->finish_5v && enable_9v_pd && xiamca_is_pd_type(cur.real_type) &&
 	    xiamca_vbus_is_9v(cur.vbus_uv) &&
 	    ctx->pd_9v_kind != XMCA_PD_9V_NONE) {
 		icl_ma = min(ctx->pd_9v_ma, XMCA_9V_ICL_MAX_MA);
@@ -802,6 +806,10 @@ static void xiamca_sync(struct xiaomi_mca_chg *ctx)
 	mutex_lock(&ctx->state_lock);
 	ctx->st.icl_ma = icl_ma;
 	mutex_unlock(&ctx->state_lock);
+
+	/* Skip both initial PD selection and the PPS keepalive after handoff. */
+	if (ctx->finish_5v)
+		goto out_unlock;
 
 	/*
 	 * Request the 9V PDO described by the PDO list once per plug session;
@@ -928,7 +936,7 @@ int xiamca_pps_get_status(u32 *pps_min_mv, u32 *pps_max_mv, u32 *pps_max_ma,
 	if (!ret)
 		ret = xiamca_read_u32_locked(ctx, XMCA_PROP_VBUS_UV, &vbus);
 	if (ret || !online || vbus < XMCA_VBUS_ONLINE_MIN_UV ||
-	    ctx->pps_max_mv < 9000) {
+	    ctx->finish_5v || ctx->pps_max_mv < 9000) {
 		ret = -EAGAIN;
 		goto out;
 	}
@@ -996,6 +1004,10 @@ int xiamca_buck_hold(bool hold)
 		return PTR_ERR(ctx);
 
 	if (hold) {
+		if (ctx->finish_5v) {
+			ret = -EAGAIN;
+			goto out;
+		}
 		ret = xiamca_write_u8_locked(ctx, XMCA_PROP_INPUT_SUSPEND, 1);
 		if (!ret)
 			ret = xiamca_write_u32_locked(ctx, XMCA_PROP_ICL, 0);
@@ -1086,6 +1098,15 @@ int xiamca_read_cells(u32 *vbat_min_mv, u32 *vbat_max_mv, int *soc_max)
 	*vbat_min_mv = vmin;
 	*vbat_max_mv = vmax;
 	*soc_max = soc_max_val;
+	/* Use the same sample as SC8541, even if SOC bounces on release.
+	 * Never change the active pump contract here. buck_hold(false)
+	 * requests 5 V after the pump has stopped.
+	 */
+	if (ctx->buck_held && soc_max_val >= XMCA_FINISH_SOC && !ctx->finish_5v) {
+		ctx->finish_5v = true;
+		dev_info(ctx->dev, "SOC %d%%: inhibit 9V after pump release until unplug\n",
+			 soc_max_val);
+	}
 	ret = 0;
 out:
 	xiamca_unlock_active(ctx);
@@ -1244,6 +1265,27 @@ static int xiamca_psy_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 		val->intval = st.vbus_uv;
 		break;
+	case POWER_SUPPLY_PROP_CURRENT_NOW: {
+		u32 ibus;
+		int ret;
+
+		if (!st.online) {
+			val->intval = 0;
+			return 0;
+		}
+		if (!mutex_trylock(&ctx->io_lock))
+			return -ENODATA;
+		if (READ_ONCE(ctx->service_up) && !READ_ONCE(ctx->dying) &&
+		    !ctx->buck_held)
+			ret = xiamca_read_u32_locked(ctx, XMCA_PROP_IBUS_UA, &ibus);
+		else
+			ret = -ENODATA;
+		mutex_unlock(&ctx->io_lock);
+		if (ret || ibus > INT_MAX)
+			return -ENODATA;
+		val->intval = ibus;
+		break;
+	}
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
 		/* Power supply CURRENT_MAX is in uA, MCA ICL is in mA. */
 		val->intval = st.icl_ma * 1000;
@@ -1268,6 +1310,7 @@ static int xiamca_psy_get_property(struct power_supply *psy,
 static enum power_supply_property xiamca_psy_props[] = {
 	POWER_SUPPLY_PROP_ONLINE,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
+	POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_CURRENT_MAX,
 	POWER_SUPPLY_PROP_STATUS,
 };
