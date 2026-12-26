@@ -821,7 +821,13 @@ static int dsi_phy_driver_probe(struct platform_device *pdev)
 		return ret;
 
 	if (phy->cfg->ops.pll_init) {
+		ret = pm_runtime_resume_and_get(dev);
+		if (ret)
+			return dev_err_probe(dev, ret,
+					     "Failed to resume PHY for PLL init\n");
+
 		ret = phy->cfg->ops.pll_init(phy);
+		pm_runtime_put_sync(dev);
 		if (ret)
 			return dev_err_probe(dev, ret,
 					     "PLL init failed; need separate clk driver\n");
