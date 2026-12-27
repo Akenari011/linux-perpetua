@@ -729,6 +729,10 @@ struct CpControl {
     slave_cooldown_ticks: u32,
     /// Consecutive CV-taper ticks with total IBUS below `CP_TAPER_MIN_IBUS_MA`.
     taper_low_ibus_ticks: u32,
+    /// Consecutive ticks with near-zero IBUS (<150 mA) while pump claims active.
+    zero_ibus_ticks: u32,
+    /// Latched once high-SOC CV taper hands off to 9V main buck until unplug or SOC <= 83%.
+    taper_handoff_done: bool,
     /// Consecutive ticks above soft `CELL_VBAT_STOP_MV` while fast-tapering.
     ovp_guard_ticks: u32,
     /// Last requested PPS voltage (mV).
@@ -752,6 +756,8 @@ impl CpControl {
             slave_busucp_enabled: true,
             slave_cooldown_ticks: 0,
             taper_low_ibus_ticks: 0,
+            zero_ibus_ticks: 0,
+            taper_handoff_done: false,
             ovp_guard_ticks: 0,
             v_req_mv: 0,
             ticks: 0,
@@ -1058,6 +1064,7 @@ fn stop_cp<Ctx: DeviceContext>(dev: &i2c::I2cClient<Ctx>, ctrl: &mut CpControl, 
     ctrl.active = false;
     ctrl.slave_cooldown_ticks = 0;
     ctrl.taper_low_ibus_ticks = 0;
+    ctrl.zero_ibus_ticks = 0;
     ctrl.v_req_mv = 0;
     ctrl.last_idle_reason = "";
     ctrl.cooldown_ticks = CP_RESTART_COOLDOWN_TICKS;
@@ -1502,6 +1509,12 @@ fn active_tick<Ctx: DeviceContext>(
 
     let cells = read_cells().map_err(|_| "xiamca_read_cells failed")?;
     let telemetry = read_telemetry(dev).map_err(|_| "ADC read failed")?;
+    let r0f = dev
+        .smbus_read_byte_data(REG_CHARGE_CTRL)
+        .map_err(|_| "reg 0x0f read failed")?;
+    let r17 = dev
+        .smbus_read_byte_data(REG_FAULT_17)
+        .map_err(|_| "fault 0x17 read failed")?;
     let f18 = dev
         .smbus_read_byte_data(REG_FAULT_18)
         .map_err(|_| "fault 0x18 read failed")?;
@@ -1509,18 +1522,28 @@ fn active_tick<Ctx: DeviceContext>(
         .smbus_read_byte_data(REG_FAULT_19)
         .map_err(|_| "fault 0x19 read failed")?;
 
+    if r0f & CHARGE_ENABLE == 0 || r17 & 0x40 == 0 {
+        if cells.soc_max >= 85 {
+            ctrl.taper_handoff_done = true;
+        }
+        return Err("master converter stopped switching (0x0f/0x17 clear)");
+    }
     if cells.vbat_max_mv >= CELL_VBAT_HARD_STOP_MV || telemetry.vbat_mv >= ADC_VBAT_HARD_STOP_MV {
         return Err("vbat_max >= 4605 mV hard guard");
     }
     if cells.vbat_max_mv >= CELL_VBAT_STOP_MV {
         ctrl.ovp_guard_ticks += 1;
         if ctrl.ovp_guard_ticks >= CP_OVP_GUARD_TICKS {
+            if cells.soc_max >= 85 {
+                ctrl.taper_handoff_done = true;
+            }
             return Err("vbat_max >= 4586 mV sustained");
         }
     } else {
         ctrl.ovp_guard_ticks = 0;
     }
     if cells.soc_max >= CELL_SOC_MAX {
+        ctrl.taper_handoff_done = true;
         return Err("weighted soc >= 94%, handoff to 9V main buck");
     }
     if pps.t_min < CELL_TEMP_MIN {
@@ -1533,6 +1556,9 @@ fn active_tick<Ctx: DeviceContext>(
         return Err("TDIE >= 90 C");
     }
     if (f18 & FAULT_18_MASK) != 0 || (f19 & FAULT_19_MASK) != 0 {
+        if cells.soc_max >= 86 {
+            ctrl.taper_handoff_done = true;
+        }
         return Err("fault register non-zero");
     }
     if telemetry.vbus_mv < CP_VBUS_MIN_MV || telemetry.vbus_mv > CP_VBUS_MAX_MV {
@@ -1704,11 +1730,24 @@ fn active_tick<Ctx: DeviceContext>(
         CELL_VBAT_CV_TAPER_MV
     };
 
+    if total_ibus < 150 {
+        ctrl.zero_ibus_ticks += 1;
+        if ctrl.zero_ibus_ticks >= 4 {
+            if cells.soc_max >= 85 {
+                ctrl.taper_handoff_done = true;
+            }
+            return Err("charge pump zero-current stall (<150 mA)");
+        }
+    } else {
+        ctrl.zero_ibus_ticks = 0;
+    }
+
     if (cells.vbat_max_mv >= cv_hold_mv || telemetry.vbat_mv >= ADC_VBAT_CV_HOLD_MV)
         && total_ibus < CP_TAPER_MIN_IBUS_MA
     {
         ctrl.taper_low_ibus_ticks += 1;
         if ctrl.taper_low_ibus_ticks >= CP_TAPER_LOW_IBUS_TICKS {
+            ctrl.taper_handoff_done = true;
             return Err("CV taper complete (<850 mA), handoff to 9V main buck");
         }
     } else {
@@ -1819,20 +1858,41 @@ fn cp_tick(data: Arc<Sc8541Data>) {
     } else if ctrl.cooldown_ticks > 0 {
         ctrl.cooldown_ticks -= 1;
     } else {
-        match check_admission() {
-            Ok(adm) => {
-                if let Err(reason) = start_cp(dev, &mut ctrl, &adm) {
-                    ctrl.last_idle_reason = reason;
+        if ctrl.taper_handoff_done {
+            if pps_get_status().is_err() {
+                ctrl.taper_handoff_done = false;
+            } else if let Ok(cells) = read_cells() {
+                if cells.soc_max <= 83 {
+                    ctrl.taper_handoff_done = false;
                 }
             }
-            Err(reason) => {
-                if ctrl.last_idle_reason != reason {
-                    dev_info!(
-                        dev.as_ref(),
-                        "SC8541: waiting to start 2:1 charge pump: {}\n",
-                        reason
-                    );
-                    ctrl.last_idle_reason = reason;
+        }
+        if ctrl.taper_handoff_done {
+            let reason = "CV taper handed off to 9V main buck";
+            if ctrl.last_idle_reason != reason {
+                dev_info!(
+                    dev.as_ref(),
+                    "SC8541: waiting to start 2:1 charge pump: {}\n",
+                    reason
+                );
+                ctrl.last_idle_reason = reason;
+            }
+        } else {
+            match check_admission() {
+                Ok(adm) => {
+                    if let Err(reason) = start_cp(dev, &mut ctrl, &adm) {
+                        ctrl.last_idle_reason = reason;
+                    }
+                }
+                Err(reason) => {
+                    if ctrl.last_idle_reason != reason {
+                        dev_info!(
+                            dev.as_ref(),
+                            "SC8541: waiting to start 2:1 charge pump: {}\n",
+                            reason
+                        );
+                        ctrl.last_idle_reason = reason;
+                    }
                 }
             }
         }
