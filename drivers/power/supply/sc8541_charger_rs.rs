@@ -199,21 +199,21 @@ const PPS_LOOP_FAST_ERR_MA: u32 = 800;
 /// - stock `ffc_fv = <4580>` (18..48 C), `ffc_volt_para` final target = `4573 mV`
 /// - stock `multi_ibus_th = <2000 1700 600>`, `cp_switch_pmic_th = <1460>` (IBAT ~= 750..850 mA IBUS)
 const CELL_VBAT_MIN_MV: u32 = 3300;
-const CELL_VBAT_SLOW_RAMP_MV: u32 = 4530;
-const CELL_VBAT_DUAL_ENTER_MAX_MV: u32 = 4430;
-const CELL_VBAT_DUAL_EXIT_MV: u32 = 4548;
-const CELL_VBAT_CV_HOLD_MV: u32 = 4555;
-const CELL_VBAT_CV_TAPER_MV: u32 = 4568;
-const CELL_VBAT_CV_FAST_TAPER_MV: u32 = 4576;
+const CELL_VBAT_SLOW_RAMP_MV: u32 = 4550;
+const CELL_VBAT_DUAL_ENTER_MAX_MV: u32 = 4445;
+const CELL_VBAT_DUAL_EXIT_MV: u32 = 4555;
+const CELL_VBAT_CV_HOLD_MV: u32 = 4573;
+const CELL_VBAT_CV_TAPER_MV: u32 = 4578;
+const CELL_VBAT_CV_FAST_TAPER_MV: u32 = 4584;
 const CELL_VBAT_COOL_CV_TAPER_MV: u32 = 4545;
-const CELL_VBAT_MAX_MV: u32 = 4560;
-const CELL_VBAT_STOP_MV: u32 = 4586;
-const CELL_VBAT_HARD_STOP_MV: u32 = 4605;
-const ADC_VBAT_SLOW_RAMP_MV: u32 = 4565;
-const ADC_VBAT_CV_HOLD_MV: u32 = 4592;
-const ADC_VBAT_CV_TAPER_MV: u32 = 4604;
-const ADC_VBAT_CV_FAST_TAPER_MV: u32 = 4616;
-const ADC_VBAT_HARD_STOP_MV: u32 = 4660;
+const CELL_VBAT_MAX_MV: u32 = 4575;
+const CELL_VBAT_STOP_MV: u32 = 4595;
+const CELL_VBAT_HARD_STOP_MV: u32 = 4615;
+const ADC_VBAT_SLOW_RAMP_MV: u32 = 4665;
+const ADC_VBAT_CV_HOLD_MV: u32 = 4700;
+const ADC_VBAT_CV_TAPER_MV: u32 = 4715;
+const ADC_VBAT_CV_FAST_TAPER_MV: u32 = 4730;
+const ADC_VBAT_HARD_STOP_MV: u32 = 4780;
 const CP_OVP_GUARD_TICKS: u32 = 3;
 const CELL_SOC_START_MAX: i32 = 96;
 const CELL_SOC_MAX: i32 = 97;
@@ -233,8 +233,8 @@ const CP_TDIE_SOFT_LIMIT_C: u16 = 82;
 const CP_TDIE_MAX_C: u16 = 90;
 
 /// Multi-stage FFC step-down IBUS ceiling (mA) matching stock `bixi-charger-common.dtsi`
-/// (`ffc_volt_para23_30` / `ffc_volt_para30_40`: 13230 -> 11386 -> 9900 -> 6500 mA IBAT,
-/// divided by 2 for 2:1 charge pump IBUS) so 75%..92% SOC sustains ~25..30W on single master pump.
+/// (`ffc_volt_para23_30` / `ffc_volt_para30_40`: 13230 -> 11386 -> 9900 -> 5940 mA IBAT,
+/// divided by 2 for 2:1 charge pump IBUS) so 75%..93% SOC sustains ~25..30W on single master pump.
 fn compute_stage_ibus_cap_ma(
     vbat_max_mv: u32,
     cell_t_min: i32,
@@ -250,9 +250,9 @@ fn compute_stage_ibus_cap_ma(
     } else if vbat_max_mv < CELL_VBAT_DUAL_EXIT_MV {
         3250
     } else if vbat_max_mv < CELL_VBAT_CV_HOLD_MV {
-        2500
+        2970
     } else {
-        1900
+        2500
     };
 
     // Stock JEITA temperature derating (`normal_volt_para13_18` & `ffc_volt_para18_23` & `40_48`).
@@ -816,10 +816,10 @@ fn check_admission() -> Result<Admission, &'static str> {
         return Err("vbat_min < 3300 mV");
     }
     if cells.vbat_max_mv > CELL_VBAT_MAX_MV {
-        return Err("vbat_max > 4555 mV");
+        return Err("vbat_max > 4575 mV");
     }
     if cells.soc_max >= CELL_SOC_START_MAX {
-        return Err("weighted soc >= 92%");
+        return Err("weighted soc >= 96%");
     }
 
     if pps.t_min < CELL_TEMP_MIN {
@@ -1530,19 +1530,19 @@ fn active_tick<Ctx: DeviceContext>(
         return Err("master converter stopped switching (0x0f CHARGE_ENABLE clear)");
     }
     if cells.vbat_max_mv >= CELL_VBAT_HARD_STOP_MV || telemetry.vbat_mv >= ADC_VBAT_HARD_STOP_MV {
-        return Err("vbat_max >= 4605 mV hard guard");
+        return Err("vbat_max >= 4615 mV hard guard");
     }
     if cells.vbat_max_mv >= CELL_VBAT_STOP_MV {
         ctrl.ovp_guard_ticks += 1;
         if ctrl.ovp_guard_ticks >= CP_OVP_GUARD_TICKS {
-            return Err("vbat_max >= 4586 mV sustained");
+            return Err("vbat_max >= 4595 mV sustained");
         }
     } else {
         ctrl.ovp_guard_ticks = 0;
     }
     if cells.soc_max >= CELL_SOC_MAX {
         ctrl.taper_handoff_done = true;
-        return Err("weighted soc >= 94%, handoff to 9V main buck");
+        return Err("weighted soc >= 97%, handoff to 9V main buck");
     }
     if pps.t_min < CELL_TEMP_MIN {
         return Err("cell temp < 13 C");
@@ -1560,11 +1560,11 @@ fn active_tick<Ctx: DeviceContext>(
         return Err("VBUS out of 6500..11500 mV");
     }
 
-    // In high-voltage CV taper (>=4.54V) as IBUS naturally decays below 780 mA
+    // In high-voltage CV taper (>=4.538V) as IBUS naturally decays below 780 mA
     // toward 380 mA (~97% SOC), mask BUSUCP so hardware under-current
     // protection does not trip prematurely and dump charging to the 4.40V buck.
-    let in_cv_low_ibus = (cells.vbat_max_mv >= CELL_VBAT_CV_HOLD_MV - 15
-        || telemetry.vbat_mv >= ADC_VBAT_CV_HOLD_MV - 15)
+    let in_cv_low_ibus = (cells.vbat_max_mv >= CELL_VBAT_CV_HOLD_MV - 35
+        || telemetry.vbat_mv >= 4575)
         && telemetry.ibus_ma < 780;
     if in_cv_low_ibus && ctrl.busucp_enabled {
         if set_bits(dev, REG_05, BUSUCP_DISABLE).is_ok() {
@@ -1751,7 +1751,7 @@ fn active_tick<Ctx: DeviceContext>(
         ctrl.taper_low_ibus_ticks += 1;
         if ctrl.taper_low_ibus_ticks >= CP_TAPER_LOW_IBUS_TICKS {
             ctrl.taper_handoff_done = true;
-            return Err("CV taper complete (<850 mA), handoff to 9V main buck");
+            return Err("CV taper complete (<380 mA), handoff to 9V main buck");
         }
     } else {
         ctrl.taper_low_ibus_ticks = 0;
