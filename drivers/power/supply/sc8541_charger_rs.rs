@@ -149,8 +149,9 @@ const CP_SLAVE_RETRY_COOLDOWN_TICKS: u32 = 5;
 const CP_BUSUCP_ENABLE_IBUS_MA: u32 = 600;
 /// Minimum target IBUS (mA) above which the slave pump is brought online.
 const CP_DUAL_MIN_TARGET_MA: u32 = 2500;
-/// Minimum master IBUS (mA) required before closing the slave charge path.
-const CP_DUAL_MASTER_MIN_IBUS_MA: u32 = 1200;
+/// Minimum master IBUS (mA) required before closing the slave charge path so
+/// load sharing across two pumps (~900+ mA each) cannot trip master BUSUCP.
+const CP_DUAL_MASTER_MIN_IBUS_MA: u32 = 1800;
 /// Delay after setting CHARGE_ENABLE on the slave before reading back 0x0F/0x17.
 const CP_SLAVE_ENABLE_WAIT_MS: i64 = 150;
 /// Initial PPS current requested while the main buck is held (the vendor
@@ -198,8 +199,8 @@ const PPS_LOOP_FAST_ERR_MA: u32 = 800;
 /// - stock `ffc_fv = <4580>` (18..48 C), `ffc_volt_para` final target = `4573 mV`
 /// - stock `multi_ibus_th = <2000 1700 600>`, `cp_switch_pmic_th = <1460>` (IBAT ~= 750..850 mA IBUS)
 const CELL_VBAT_MIN_MV: u32 = 3300;
-const CELL_VBAT_SLOW_RAMP_MV: u32 = 4480;
-const CELL_VBAT_DUAL_ENTER_MAX_MV: u32 = 4525;
+const CELL_VBAT_SLOW_RAMP_MV: u32 = 4530;
+const CELL_VBAT_DUAL_ENTER_MAX_MV: u32 = 4430;
 const CELL_VBAT_DUAL_EXIT_MV: u32 = 4548;
 const CELL_VBAT_CV_HOLD_MV: u32 = 4555;
 const CELL_VBAT_CV_TAPER_MV: u32 = 4568;
@@ -208,7 +209,7 @@ const CELL_VBAT_COOL_CV_TAPER_MV: u32 = 4545;
 const CELL_VBAT_MAX_MV: u32 = 4560;
 const CELL_VBAT_STOP_MV: u32 = 4586;
 const CELL_VBAT_HARD_STOP_MV: u32 = 4605;
-const ADC_VBAT_SLOW_RAMP_MV: u32 = 4530;
+const ADC_VBAT_SLOW_RAMP_MV: u32 = 4565;
 const ADC_VBAT_CV_HOLD_MV: u32 = 4592;
 const ADC_VBAT_CV_TAPER_MV: u32 = 4604;
 const ADC_VBAT_CV_FAST_TAPER_MV: u32 = 4616;
@@ -232,9 +233,8 @@ const CP_TDIE_SOFT_LIMIT_C: u16 = 82;
 const CP_TDIE_MAX_C: u16 = 90;
 
 /// Multi-stage FFC step-down IBUS ceiling (mA) matching stock `bixi-charger-common.dtsi`
-/// (`ffc_volt_para23_30` / `ffc_volt_para30_40`: 13230 -> 11386 -> 9900 -> 5940 mA IBAT,
-/// divided by 2 for 2:1 charge pump IBUS) so 75%..88% SOC sustains ~28W instead of
-/// stalling at ~10W under load IR drop.
+/// (`ffc_volt_para23_30` / `ffc_volt_para30_40`: 13230 -> 11386 -> 9900 -> 6500 mA IBAT,
+/// divided by 2 for 2:1 charge pump IBUS) so 75%..92% SOC sustains ~25..30W on single master pump.
 fn compute_stage_ibus_cap_ma(
     vbat_max_mv: u32,
     cell_t_min: i32,
@@ -248,11 +248,11 @@ fn compute_stage_ibus_cap_ma(
     } else if vbat_max_mv < 4445 {
         4950
     } else if vbat_max_mv < CELL_VBAT_DUAL_EXIT_MV {
-        2970
+        3250
     } else if vbat_max_mv < CELL_VBAT_CV_HOLD_MV {
-        2400
+        2500
     } else {
-        1800
+        1900
     };
 
     // Stock JEITA temperature derating (`normal_volt_para13_18` & `ffc_volt_para18_23` & `40_48`).
@@ -952,6 +952,13 @@ fn try_enable_slave<Ctx: DeviceContext>(
 
     clear_latched_flags(slave);
 
+    // Temporarily mask BUSUCP on the master pump before closing the slave path
+    // so the instant 50/50 load-split step cannot trip master under-current
+    // protection; active_tick() re-enables it once master IBUS >= 600 mA.
+    if set_bits(master, REG_05, BUSUCP_DISABLE).is_ok() {
+        ctrl.busucp_enabled = false;
+    }
+
     if let Err(err) = set_bits(slave, REG_CHARGE_CTRL, CHARGE_ENABLE) {
         dev_warn!(
             master.as_ref(),
@@ -1512,9 +1519,6 @@ fn active_tick<Ctx: DeviceContext>(
     let r0f = dev
         .smbus_read_byte_data(REG_CHARGE_CTRL)
         .map_err(|_| "reg 0x0f read failed")?;
-    let r17 = dev
-        .smbus_read_byte_data(REG_FAULT_17)
-        .map_err(|_| "fault 0x17 read failed")?;
     let f18 = dev
         .smbus_read_byte_data(REG_FAULT_18)
         .map_err(|_| "fault 0x18 read failed")?;
@@ -1522,11 +1526,8 @@ fn active_tick<Ctx: DeviceContext>(
         .smbus_read_byte_data(REG_FAULT_19)
         .map_err(|_| "fault 0x19 read failed")?;
 
-    if r0f & CHARGE_ENABLE == 0 || r17 & 0x40 == 0 {
-        if cells.soc_max >= 85 {
-            ctrl.taper_handoff_done = true;
-        }
-        return Err("master converter stopped switching (0x0f/0x17 clear)");
+    if r0f & CHARGE_ENABLE == 0 {
+        return Err("master converter stopped switching (0x0f CHARGE_ENABLE clear)");
     }
     if cells.vbat_max_mv >= CELL_VBAT_HARD_STOP_MV || telemetry.vbat_mv >= ADC_VBAT_HARD_STOP_MV {
         return Err("vbat_max >= 4605 mV hard guard");
@@ -1534,9 +1535,6 @@ fn active_tick<Ctx: DeviceContext>(
     if cells.vbat_max_mv >= CELL_VBAT_STOP_MV {
         ctrl.ovp_guard_ticks += 1;
         if ctrl.ovp_guard_ticks >= CP_OVP_GUARD_TICKS {
-            if cells.soc_max >= 85 {
-                ctrl.taper_handoff_done = true;
-            }
             return Err("vbat_max >= 4586 mV sustained");
         }
     } else {
@@ -1556,9 +1554,6 @@ fn active_tick<Ctx: DeviceContext>(
         return Err("TDIE >= 90 C");
     }
     if (f18 & FAULT_18_MASK) != 0 || (f19 & FAULT_19_MASK) != 0 {
-        if cells.soc_max >= 86 {
-            ctrl.taper_handoff_done = true;
-        }
         return Err("fault register non-zero");
     }
     if telemetry.vbus_mv < CP_VBUS_MIN_MV || telemetry.vbus_mv > CP_VBUS_MAX_MV {
@@ -1733,9 +1728,6 @@ fn active_tick<Ctx: DeviceContext>(
     if total_ibus < 150 {
         ctrl.zero_ibus_ticks += 1;
         if ctrl.zero_ibus_ticks >= 4 {
-            if cells.soc_max >= 85 {
-                ctrl.taper_handoff_done = true;
-            }
             return Err("charge pump zero-current stall (<150 mA)");
         }
     } else {
@@ -1756,8 +1748,7 @@ fn active_tick<Ctx: DeviceContext>(
 
     let mut v_req = ctrl.v_req_mv;
     // Lead-compensated CV control: combine zero-latency SC8541 VBAT(adc) with
-    // fuel-gauge cell voltage and pace high-voltage (>4.48V) steps to +20 mV
-    // every 2 s so the 1.5 s bq27z561 gauge latency never overshoots 4586 mV.
+    // fuel-gauge cell voltage and pace final approach (>=4.53V) to +20 mV/s.
     if cells.vbat_max_mv >= CELL_VBAT_CV_FAST_TAPER_MV
         || telemetry.vbat_mv >= ADC_VBAT_CV_FAST_TAPER_MV
     {
@@ -1772,9 +1763,7 @@ fn active_tick<Ctx: DeviceContext>(
         if cells.vbat_max_mv >= CELL_VBAT_SLOW_RAMP_MV
             || telemetry.vbat_mv >= ADC_VBAT_SLOW_RAMP_MV
         {
-            if ctrl.ticks % 2 == 0 {
-                v_req = v_req.saturating_add(PPS_STEP_MV);
-            }
+            v_req = v_req.saturating_add(PPS_STEP_MV);
         } else {
             let step = if target_ma - total_ibus > PPS_LOOP_FAST_ERR_MA {
                 PPS_LOOP_FAST_STEP_MV
