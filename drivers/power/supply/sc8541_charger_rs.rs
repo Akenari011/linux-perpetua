@@ -215,15 +215,15 @@ const ADC_VBAT_CV_TAPER_MV: u32 = 4604;
 const ADC_VBAT_CV_FAST_TAPER_MV: u32 = 4616;
 const ADC_VBAT_HARD_STOP_MV: u32 = 4660;
 const CP_OVP_GUARD_TICKS: u32 = 3;
-const CELL_SOC_START_MAX: i32 = 92;
-const CELL_SOC_MAX: i32 = 94;
+const CELL_SOC_START_MAX: i32 = 96;
+const CELL_SOC_MAX: i32 = 97;
 const CELL_TEMP_MIN: i32 = 130;
 const CELL_TEMP_COOL_MAX: i32 = 180;
 const CELL_TEMP_WARM_LOW: i32 = 230;
 const CELL_TEMP_MAX: i32 = 450;
 
-/// Single-pump CV taper handoff threshold to 9V main buck (stock `cp_switch_pmic_th = 1460` mA IBAT).
-const CP_TAPER_MIN_IBUS_MA: u32 = 850;
+/// Single-pump CV taper handoff threshold to 9V main buck (~760 mA IBAT at ~97% SOC).
+const CP_TAPER_MIN_IBUS_MA: u32 = 380;
 const CP_TAPER_LOW_IBUS_TICKS: u32 = 3;
 
 /// Pump VBUS and die temperature limits.
@@ -1560,9 +1560,20 @@ fn active_tick<Ctx: DeviceContext>(
         return Err("VBUS out of 6500..11500 mV");
     }
 
-    // Re-enable BUSUCP once the pump draws enough current that the
-    // under-current protection cannot trip on a zero-current start-up.
-    if !ctrl.busucp_enabled && telemetry.ibus_ma >= CP_BUSUCP_ENABLE_IBUS_MA {
+    // In high-voltage CV taper (>=4.54V) as IBUS naturally decays below 780 mA
+    // toward 380 mA (~97% SOC), mask BUSUCP so hardware under-current
+    // protection does not trip prematurely and dump charging to the 4.40V buck.
+    let in_cv_low_ibus = (cells.vbat_max_mv >= CELL_VBAT_CV_HOLD_MV - 15
+        || telemetry.vbat_mv >= ADC_VBAT_CV_HOLD_MV - 15)
+        && telemetry.ibus_ma < 780;
+    if in_cv_low_ibus && ctrl.busucp_enabled {
+        if set_bits(dev, REG_05, BUSUCP_DISABLE).is_ok() {
+            ctrl.busucp_enabled = false;
+        }
+    } else if !in_cv_low_ibus
+        && !ctrl.busucp_enabled
+        && telemetry.ibus_ma >= CP_BUSUCP_ENABLE_IBUS_MA
+    {
         clear_bits(dev, REG_05, BUSUCP_DISABLE).map_err(|_| "failed to re-enable BUSUCP")?;
         ctrl.busucp_enabled = true;
         dev_info!(
