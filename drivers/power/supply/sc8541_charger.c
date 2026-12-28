@@ -173,6 +173,7 @@
 #define SC8541_CELL_SOC_START_MAX	100
 #define SC8541_CELL_SOC_MAX		100
 #define SC8541_TAPER_RECHARGE_SOC	97
+#define SC8541_TAPER_RECHARGE_VBAT_MV	4420U
 #define SC8541_CELL_TEMP_MIN		130
 #define SC8541_CELL_TEMP_COOL_MAX	180
 #define SC8541_CELL_TEMP_WARM_LOW	230
@@ -754,11 +755,6 @@ static const char *sc8541_check_admission(struct sc8541_admission *adm,
 		*handoff = true;
 		return "weighted soc >= 100%";
 	}
-	if (adm->cells.soc_max > SC8541_TAPER_RECHARGE_SOC) {
-		*idle_backoff = true;
-		*handoff = true;
-		return "high SOC (>= 98%), handoff to main buck";
-	}
 
 	if (adm->pps.t_min < SC8541_CELL_TEMP_MIN)
 		return "cell temp < 13 C";
@@ -993,10 +989,28 @@ static const char *sc8541_start_cp(struct sc8541_data *data,
 		return "ADC read failed during start";
 	}
 	if (tel.vbat_mv >= SC8541_ADC_VBAT_SLOW_RAMP_MV) {
-		data->taper_handoff_done = true;
-		sc8541_stop_cp(data,
-			       "VBAT(adc) >= 4665 mV near full, handoff to main buck");
-		return "VBAT(adc) >= 4665 mV near full, handoff to main buck";
+		if (adm->cells.vbat_max_mv >= SC8541_TAPER_RECHARGE_VBAT_MV) {
+			data->taper_handoff_done = true;
+			sc8541_stop_cp(data,
+				       "VBAT(adc) >= 4665 mV near full, handoff to main buck");
+			return "VBAT(adc) >= 4665 mV near full, handoff to main buck";
+		}
+
+		data->self_stop_count++;
+		if (data->self_stop_count >= SC8541_SELF_STOP_MAX_RETRIES) {
+			data->self_stop_latched = true;
+			data->cooldown_ticks = 0;
+			dev_warn(dev,
+				 "SC8541: VBAT(adc) %u mV diverges from cell %u mV %u times; latching handoff until replug\n",
+				 tel.vbat_mv, adm->cells.vbat_max_mv,
+				 data->self_stop_count);
+		} else {
+			data->cooldown_ticks = min(SC8541_SELF_STOP_BACKOFF_STEP_S *
+						   (1U << min(data->self_stop_count - 1U, 2U)),
+						   SC8541_SELF_STOP_BACKOFF_MAX_TICKS);
+		}
+		sc8541_stop_cp(data, "VBAT(adc) >= 4665 mV diverges from cell voltage");
+		return "VBAT(adc) >= 4665 mV diverges from cell voltage";
 	}
 
 	hi = min(adm->pps.max_mv, SC8541_PPS_CEIL_MV);
@@ -1274,9 +1288,10 @@ static const char *sc8541_active_tick(struct sc8541_data *data)
 		return "fault 0x19 read failed";
 
 	if (!(r0f & SC8541_CHARGE_ENABLE)) {
-		bool near_full = cells.soc_max > SC8541_TAPER_RECHARGE_SOC ||
+		bool near_full = cells.soc_max >= SC8541_CELL_SOC_MAX ||
 				 cells.vbat_max_mv >= sc8541_near_full_vbat_mv(pps.t_min) ||
-				 tel.vbat_mv >= SC8541_ADC_VBAT_SLOW_RAMP_MV;
+				 (tel.vbat_mv >= SC8541_ADC_VBAT_SLOW_RAMP_MV &&
+				  cells.vbat_max_mv >= SC8541_TAPER_RECHARGE_VBAT_MV);
 
 		if (near_full) {
 			data->taper_handoff_done = true;
@@ -1489,7 +1504,8 @@ static const char *sc8541_active_tick(struct sc8541_data *data)
 	}
 
 	if ((cells.vbat_max_mv >= cv_hold_mv ||
-	     tel.vbat_mv >= SC8541_ADC_VBAT_CV_HOLD_MV) &&
+	     (tel.vbat_mv >= SC8541_ADC_VBAT_CV_HOLD_MV &&
+	      cells.vbat_max_mv >= SC8541_TAPER_RECHARGE_VBAT_MV)) &&
 	    total_ibus < SC8541_TAPER_MIN_IBUS_MA) {
 		data->taper_low_ibus_ticks++;
 		if (data->taper_low_ibus_ticks >= SC8541_TAPER_LOW_IBUS_TICKS) {
@@ -1575,8 +1591,11 @@ static void sc8541_cp_work(struct work_struct *work)
 	if (data->active) {
 		const char *reason = sc8541_active_tick(data);
 
-		if (reason)
+		if (reason) {
 			sc8541_stop_cp(data, reason);
+			if (data->taper_handoff_done || data->self_stop_latched)
+				next_ms = SC8541_IDLE_POLL_INTERVAL_MS;
+		}
 	} else if (data->cooldown_ticks > 0) {
 		data->cooldown_ticks--;
 	} else {
@@ -1600,12 +1619,14 @@ static void sc8541_cp_work(struct work_struct *work)
 				   !data->self_stop_latched &&
 				   !xiamca_read_cells(&cells.vbat_min_mv,
 						      &cells.vbat_max_mv,
-						      &cells.soc_max) &&
-				   cells.soc_max <= SC8541_TAPER_RECHARGE_SOC) {
+						      &cells.soc_max)) {
 				u32 rearm_vbat_mv =
 					sc8541_near_full_vbat_mv(pps.t_min) - 20U;
 
-				if (cells.vbat_max_mv < rearm_vbat_mv)
+				if ((cells.soc_max <= SC8541_TAPER_RECHARGE_SOC &&
+				     cells.vbat_max_mv < rearm_vbat_mv) ||
+				    (cells.soc_max < SC8541_CELL_SOC_MAX &&
+				     cells.vbat_max_mv < SC8541_TAPER_RECHARGE_VBAT_MV))
 					data->taper_handoff_done = false;
 			}
 		}
@@ -1631,8 +1652,12 @@ static void sc8541_cp_work(struct work_struct *work)
 
 			if (!reason) {
 				reason = sc8541_start_cp(data, &adm);
-				if (reason)
+				if (reason) {
 					data->last_idle_reason = reason;
+					if (data->taper_handoff_done ||
+					    data->self_stop_latched)
+						next_ms = SC8541_IDLE_POLL_INTERVAL_MS;
+				}
 			} else {
 				if (handoff)
 					data->taper_handoff_done = true;
@@ -1666,7 +1691,7 @@ static int sc8541_psy_notifier_cb(struct notifier_block *nb,
 	if (action == PSY_EVENT_PROP_CHANGED && psy && psy->desc &&
 	    psy->desc->name && !strcmp(psy->desc->name, "xiaomi-mca-usb") &&
 	    !READ_ONCE(data->stopped) && !READ_ONCE(data->suspended))
-		mod_delayed_work(system_wq, &data->work, msecs_to_jiffies(200));
+		mod_delayed_work(system_percpu_wq, &data->work, msecs_to_jiffies(200));
 
 	return NOTIFY_OK;
 }
