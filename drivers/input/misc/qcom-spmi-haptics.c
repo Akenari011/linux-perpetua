@@ -37,11 +37,21 @@
 #define   VMAX_MV_MAX			10000
 #define HAP_CFG_DRV_WF_SEL_REG		0x49
 #define  DRV_WF_FMT_BIT			BIT(4)
+#define  DRV_WF_SEL_MASK		GENMASK(1, 0)
+#define   DRV_WF_SINE			1
 #define HAP_CFG_SPMI_PLAY_REG		0x4C
 #define  PLAY_EN_BIT			BIT(7)
+#define  BRAKE_EN_BIT			BIT(3)
 #define  PAT_SRC_MASK			GENMASK(2, 0)
 #define   PAT_SRC_FIFO			0
 #define   PAT_SRC_DIRECT_PLAY		1
+#define HAP_CFG_BRAKE_MODE_CFG_REG	0x50
+#define  BRAKE_MODE_MASK		GENMASK(7, 6)
+#define   BRAKE_MODE_OL			0
+#define  BRAKE_SINE_GAIN_MASK		GENMASK(3, 2)
+#define   BRAKE_SINE_GAIN_X1		0
+#define  BRAKE_WF_SEL_MASK		GENMASK(1, 0)
+#define   BRAKE_WF_SINE			1
 #define HAP_CFG_TLRA_OL_HIGH_REG	0x5C
 #define  TLRA_OL_MSB_MASK		GENMASK(3, 0)
 #define   TLRA_STEP_US			5
@@ -85,6 +95,8 @@
 #define HAP_PTN_FIFO_DIN_1B_REG		0x2C
 #define HAP_PTN_MEM_OP_ACCESS_REG	0x2D
 #define  MEM_FLUSH_RELOAD_BIT		BIT(0)
+#define HAP_PTN_BRAKE_AMP_REG		0x70
+#define  BRAKE_PATTERN_LEN		8
 #define HAP_PTN_MMAP_FIFO_REG		0xA0
 #define  MMAP_FIFO_EXIST_BIT		BIT(7)
 #define  MMAP_FIFO_LEN_MASK		GENMASK(6, 0)
@@ -181,6 +193,8 @@ struct haptics_play_req {
  * @pat_mmap:          the PATx_MEM partitions are set in MMAP_PAT1..4
  * @has_ramp_dn_cfg2:  RAMP_DN_CFG2 register is present
  * @has_mem_flush:     MEM_OP_ACCESS register is present to flush the FIFO
+ * @has_ol_sine_brake: configure sine drive and 3-step OL reverse brake
+ * @preserve_boot_tlra: keep boot-calibrated TLRA_OL within +/-10% of DT
  */
 struct qcom_haptics_hw {
 	u32 mem_bytes;
@@ -192,6 +206,8 @@ struct qcom_haptics_hw {
 	bool pat_mmap;
 	bool has_ramp_dn_cfg2;
 	bool has_mem_flush;
+	bool has_ol_sine_brake;
+	bool preserve_boot_tlra;
 };
 
 /* PM8350B */
@@ -226,6 +242,8 @@ static const struct qcom_haptics_hw hap530_hv = {
 	.fault_clr		= FAULT_CLR_HAP530,
 	.has_ramp_dn_cfg2	= true,
 	.has_mem_flush		= true,
+	.has_ol_sine_brake	= true,
+	.preserve_boot_tlra	= true,
 };
 
 /**
@@ -333,8 +351,26 @@ static int haptics_set_vmax(struct qcom_haptics *h, u32 vmax_mv)
 
 static int haptics_config_lra_period(struct qcom_haptics *h)
 {
-	u32 tmp = h->t_lra_us / TLRA_STEP_US;
+	u32 hi = 0, lo = 0, boot_us, tmp;
 	int err;
+
+	if (h->hw->preserve_boot_tlra &&
+	    !regmap_read(h->regmap, h->cfg_base + HAP_CFG_TLRA_OL_HIGH_REG, &hi) &&
+	    !regmap_read(h->regmap, h->cfg_base + HAP_CFG_TLRA_OL_LOW_REG, &lo)) {
+		boot_us = (((hi & TLRA_OL_MSB_MASK) << 8) | (lo & 0xFF)) *
+			  TLRA_STEP_US;
+		/* Keep boot-calibrated f0 if valid and within +/-10% of DT nominal */
+		if (boot_us >= TLRA_STEP_US && boot_us <= TLRA_US_MAX &&
+		    boot_us >= (h->t_lra_us * 9) / 10 &&
+		    boot_us <= (h->t_lra_us * 11) / 10) {
+			dev_dbg(h->dev,
+				"keeping boot-calibrated LRA period %u us (DT nominal %u us)\n",
+				boot_us, h->t_lra_us);
+			h->t_lra_us = boot_us;
+		}
+	}
+
+	tmp = DIV_ROUND_CLOSEST(h->t_lra_us, TLRA_STEP_US);
 
 	err = cfg_write(h, HAP_CFG_TLRA_OL_HIGH_REG, (tmp >> 8) & TLRA_OL_MSB_MASK);
 	if (err)
@@ -345,6 +381,40 @@ static int haptics_config_lra_period(struct qcom_haptics *h)
 		return err;
 
 	return 0;
+}
+
+static int haptics_configure_drive_and_brake(struct qcom_haptics *h)
+{
+	/* Three-step decaying open-loop reverse brake envelope (100%, 25%, 12.5%) */
+	static const u8 brake_pat[BRAKE_PATTERN_LEN] = {
+		0xff, 0x3f, 0x1f, 0x00, 0x00, 0x00, 0x00, 0x00,
+	};
+	u32 val;
+	int err;
+
+	if (!h->hw->has_ol_sine_brake)
+		return 0;
+
+	/* Sine drive waveform + 2's complement sample format */
+	err = cfg_update_bits(h, HAP_CFG_DRV_WF_SEL_REG,
+			      DRV_WF_SEL_MASK | DRV_WF_FMT_BIT,
+			      FIELD_PREP(DRV_WF_SEL_MASK, DRV_WF_SINE));
+	if (err)
+		return err;
+
+	/* Open-loop sine brake avoids SDAM calibration dependency */
+	val = FIELD_PREP(BRAKE_MODE_MASK, BRAKE_MODE_OL) |
+	      FIELD_PREP(BRAKE_SINE_GAIN_MASK, BRAKE_SINE_GAIN_X1) |
+	      FIELD_PREP(BRAKE_WF_SEL_MASK, BRAKE_WF_SINE);
+	err = cfg_update_bits(h, HAP_CFG_BRAKE_MODE_CFG_REG,
+			      BRAKE_MODE_MASK | BRAKE_SINE_GAIN_MASK |
+			      BRAKE_WF_SEL_MASK,
+			      val);
+	if (err)
+		return err;
+
+	return ptn_bulk_write(h, HAP_PTN_BRAKE_AMP_REG, brake_pat,
+			      sizeof(brake_pat));
 }
 
 static int haptics_enable_module(struct qcom_haptics *h, bool enable)
@@ -562,7 +632,9 @@ static int haptics_start_direct_play(struct qcom_haptics *h, int effect_id)
 		return err;
 
 	err = cfg_write(h, HAP_CFG_SPMI_PLAY_REG,
-			 PLAY_EN_BIT | FIELD_PREP(PAT_SRC_MASK, PAT_SRC_DIRECT_PLAY));
+			PLAY_EN_BIT |
+			(h->hw->has_ol_sine_brake ? BRAKE_EN_BIT : 0) |
+			FIELD_PREP(PAT_SRC_MASK, PAT_SRC_DIRECT_PLAY));
 	if (err)
 		return err;
 
@@ -1247,6 +1319,10 @@ static int qcom_haptics_probe(struct platform_device *pdev)
 		return ret;
 
 	ret = haptics_configure_autores(h);
+	if (ret)
+		return ret;
+
+	ret = haptics_configure_drive_and_brake(h);
 	if (ret)
 		return ret;
 
