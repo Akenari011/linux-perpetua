@@ -37,11 +37,21 @@
 #define   VMAX_MV_MAX			10000
 #define HAP_CFG_DRV_WF_SEL_REG		0x49
 #define  DRV_WF_FMT_BIT			BIT(4)
+#define  DRV_WF_SEL_MASK		GENMASK(1, 0)
+#define   DRV_WF_SINE			1
 #define HAP_CFG_SPMI_PLAY_REG		0x4C
 #define  PLAY_EN_BIT			BIT(7)
+#define  BRAKE_EN_BIT			BIT(3)
 #define  PAT_SRC_MASK			GENMASK(2, 0)
 #define   PAT_SRC_FIFO			0
 #define   PAT_SRC_DIRECT_PLAY		1
+#define HAP_CFG_BRAKE_MODE_CFG_REG	0x50
+#define  BRAKE_MODE_MASK		GENMASK(7, 6)
+#define   BRAKE_MODE_OL			0
+#define  BRAKE_SINE_GAIN_MASK		GENMASK(3, 2)
+#define   BRAKE_SINE_GAIN_X1		0
+#define  BRAKE_WF_SEL_MASK		GENMASK(1, 0)
+#define   BRAKE_WF_SINE			1
 #define HAP_CFG_TLRA_OL_HIGH_REG	0x5C
 #define  TLRA_OL_MSB_MASK		GENMASK(3, 0)
 #define   TLRA_STEP_US			5
@@ -85,6 +95,8 @@
 #define HAP_PTN_FIFO_DIN_1B_REG		0x2C
 #define HAP_PTN_MEM_OP_ACCESS_REG	0x2D
 #define  MEM_FLUSH_RELOAD_BIT		BIT(0)
+#define HAP_PTN_BRAKE_AMP_REG		0x70
+#define  BRAKE_PATTERN_LEN		8
 #define HAP_PTN_MMAP_FIFO_REG		0xA0
 #define  MMAP_FIFO_EXIST_BIT		BIT(7)
 #define  MMAP_FIFO_LEN_MASK		GENMASK(6, 0)
@@ -92,6 +104,8 @@
 #define  MMAP_PAT_REGS			4
 
 #define FIFO_INIT_FILL			320
+#define FIFO_INIT_FILL_HAP530		1024
+#define FIFO_STOP_MARGIN_MS		15
 
 #define HAPTICS_AUTOSUSPEND_MS		1000
 
@@ -141,6 +155,7 @@ enum qcom_haptics_play_rate {
  * @play_rate:	FIFO mode play rate
  * @fifo_data:	8-bit data samples consumed in FIFO mode
  * @data_len:	length of the FIFO data samples
+ * @fifo_clipped: true if FF_CUSTOM length was capped by replay.length
  */
 struct qcom_haptics_effect {
 	enum qcom_haptics_mode mode;
@@ -152,6 +167,7 @@ struct qcom_haptics_effect {
 	enum qcom_haptics_play_rate play_rate;
 	s8 *fifo_data;
 	u32 data_len;
+	bool fifo_clipped;
 };
 
 /**
@@ -172,20 +188,26 @@ struct haptics_play_req {
  * @fifo_mem_step:     bytes per unit of MMAP_FIFO length, or 0 for fixed FIFO
  * @fifo_thresh_step:  bytes per unit of the FIFO empty threshold
  * @fifo_empty_thresh: FIFO empty refill threshold in bytes
+ * @fifo_init_fill:    maximum initial FIFO preload in bytes
  * @fault_clr:         all the bits of FAULT_CLR
  * @pat_mmap:          the PATx_MEM partitions are set in MMAP_PAT1..4
  * @has_ramp_dn_cfg2:  RAMP_DN_CFG2 register is present
  * @has_mem_flush:     MEM_OP_ACCESS register is present to flush the FIFO
+ * @has_ol_sine_brake: configure sine drive and 3-step OL reverse brake
+ * @preserve_boot_tlra: keep boot-calibrated TLRA_OL within +/-10% of DT
  */
 struct qcom_haptics_hw {
 	u32 mem_bytes;
 	u32 fifo_mem_step;
 	u32 fifo_thresh_step;
 	u32 fifo_empty_thresh;
+	u32 fifo_init_fill;
 	u8 fault_clr;
 	bool pat_mmap;
 	bool has_ramp_dn_cfg2;
 	bool has_mem_flush;
+	bool has_ol_sine_brake;
+	bool preserve_boot_tlra;
 };
 
 /* PM8350B */
@@ -193,6 +215,7 @@ static const struct qcom_haptics_hw hap520_hv = {
 	.mem_bytes		= 640,
 	.fifo_thresh_step	= 40,
 	.fifo_empty_thresh	= 280,
+	.fifo_init_fill		= FIFO_INIT_FILL,
 	.fault_clr		= FAULT_CLR_HAP525,
 };
 
@@ -202,6 +225,7 @@ static const struct qcom_haptics_hw hap525_hv = {
 	.fifo_mem_step		= 128,
 	.fifo_thresh_step	= 32,
 	.fifo_empty_thresh	= 256,
+	.fifo_init_fill		= FIFO_INIT_FILL,
 	.fault_clr		= FAULT_CLR_HAP525,
 	.pat_mmap		= true,
 	.has_ramp_dn_cfg2	= true,
@@ -214,9 +238,12 @@ static const struct qcom_haptics_hw hap530_hv = {
 	.fifo_mem_step		= 64,
 	.fifo_thresh_step	= 64,
 	.fifo_empty_thresh	= 256,
+	.fifo_init_fill		= FIFO_INIT_FILL_HAP530,
 	.fault_clr		= FAULT_CLR_HAP530,
 	.has_ramp_dn_cfg2	= true,
 	.has_mem_flush		= true,
+	.has_ol_sine_brake	= true,
+	.preserve_boot_tlra	= true,
 };
 
 /**
@@ -324,8 +351,26 @@ static int haptics_set_vmax(struct qcom_haptics *h, u32 vmax_mv)
 
 static int haptics_config_lra_period(struct qcom_haptics *h)
 {
-	u32 tmp = h->t_lra_us / TLRA_STEP_US;
+	u32 hi = 0, lo = 0, boot_us, tmp;
 	int err;
+
+	if (h->hw->preserve_boot_tlra &&
+	    !regmap_read(h->regmap, h->cfg_base + HAP_CFG_TLRA_OL_HIGH_REG, &hi) &&
+	    !regmap_read(h->regmap, h->cfg_base + HAP_CFG_TLRA_OL_LOW_REG, &lo)) {
+		boot_us = (((hi & TLRA_OL_MSB_MASK) << 8) | (lo & 0xFF)) *
+			  TLRA_STEP_US;
+		/* Keep boot-calibrated f0 if valid and within +/-10% of DT nominal */
+		if (boot_us >= TLRA_STEP_US && boot_us <= TLRA_US_MAX &&
+		    boot_us >= (h->t_lra_us * 9) / 10 &&
+		    boot_us <= (h->t_lra_us * 11) / 10) {
+			dev_dbg(h->dev,
+				"keeping boot-calibrated LRA period %u us (DT nominal %u us)\n",
+				boot_us, h->t_lra_us);
+			h->t_lra_us = boot_us;
+		}
+	}
+
+	tmp = DIV_ROUND_CLOSEST(h->t_lra_us, TLRA_STEP_US);
 
 	err = cfg_write(h, HAP_CFG_TLRA_OL_HIGH_REG, (tmp >> 8) & TLRA_OL_MSB_MASK);
 	if (err)
@@ -336,6 +381,40 @@ static int haptics_config_lra_period(struct qcom_haptics *h)
 		return err;
 
 	return 0;
+}
+
+static int haptics_configure_drive_and_brake(struct qcom_haptics *h)
+{
+	/* Three-step decaying open-loop reverse brake envelope (100%, 25%, 12.5%) */
+	static const u8 brake_pat[BRAKE_PATTERN_LEN] = {
+		0xff, 0x3f, 0x1f, 0x00, 0x00, 0x00, 0x00, 0x00,
+	};
+	u32 val;
+	int err;
+
+	if (!h->hw->has_ol_sine_brake)
+		return 0;
+
+	/* Sine drive waveform + 2's complement sample format */
+	err = cfg_update_bits(h, HAP_CFG_DRV_WF_SEL_REG,
+			      DRV_WF_SEL_MASK | DRV_WF_FMT_BIT,
+			      FIELD_PREP(DRV_WF_SEL_MASK, DRV_WF_SINE));
+	if (err)
+		return err;
+
+	/* Open-loop sine brake avoids SDAM calibration dependency */
+	val = FIELD_PREP(BRAKE_MODE_MASK, BRAKE_MODE_OL) |
+	      FIELD_PREP(BRAKE_SINE_GAIN_MASK, BRAKE_SINE_GAIN_X1) |
+	      FIELD_PREP(BRAKE_WF_SEL_MASK, BRAKE_WF_SINE);
+	err = cfg_update_bits(h, HAP_CFG_BRAKE_MODE_CFG_REG,
+			      BRAKE_MODE_MASK | BRAKE_SINE_GAIN_MASK |
+			      BRAKE_WF_SEL_MASK,
+			      val);
+	if (err)
+		return err;
+
+	return ptn_bulk_write(h, HAP_PTN_BRAKE_AMP_REG, brake_pat,
+			      sizeof(brake_pat));
 }
 
 static int haptics_enable_module(struct qcom_haptics *h, bool enable)
@@ -553,7 +632,9 @@ static int haptics_start_direct_play(struct qcom_haptics *h, int effect_id)
 		return err;
 
 	err = cfg_write(h, HAP_CFG_SPMI_PLAY_REG,
-			 PLAY_EN_BIT | FIELD_PREP(PAT_SRC_MASK, PAT_SRC_DIRECT_PLAY));
+			PLAY_EN_BIT |
+			(h->hw->has_ol_sine_brake ? BRAKE_EN_BIT : 0) |
+			FIELD_PREP(PAT_SRC_MASK, PAT_SRC_DIRECT_PLAY));
 	if (err)
 		return err;
 
@@ -610,7 +691,7 @@ static int haptics_start_fifo(struct qcom_haptics *h, int effect_id)
 	guard(mutex)(&h->fifo_lock);
 
 	/* Write the initial chunk and initialise streaming state */
-	init_len = min_t(u32, eff->data_len, FIFO_INIT_FILL);
+	init_len = min3(eff->data_len, h->hw->fifo_init_fill, h->fifo_len);
 	err = haptics_write_fifo_chunk(h, eff->fifo_data, init_len);
 	if (err)
 		return err;
@@ -748,6 +829,15 @@ static void haptics_stop(struct qcom_haptics *h, bool put_noidle)
 	}
 }
 
+static void haptics_stop_effect(struct qcom_haptics *h, int effect_id)
+{
+	lockdep_assert_held(&h->play_lock);
+
+	haptics_queue_remove_effect(h, effect_id);
+	if (h->active_effect_id == effect_id)
+		haptics_stop(h, false);
+}
+
 /*
  * haptics_start: start to play an effect
  * @h:	haptics device
@@ -807,7 +897,14 @@ static int haptics_start(struct qcom_haptics *h, int effect_id)
 	h->active_effect_id = effect_id;
 	h->active_mode = eff->mode;
 
-	timeout = msecs_to_jiffies(eff->length_ms);
+	/*
+	 * Hardware stops FIFO playback automatically after draining the buffer.
+	 * Add slack so jiffies granularity does not cut off the trailing tail,
+	 * unless userspace explicitly capped playback with replay.length.
+	 */
+	timeout = msecs_to_jiffies(eff->length_ms +
+				   (eff->mode == HAPTICS_FIFO && !eff->fifo_clipped ?
+				    FIFO_STOP_MARGIN_MS : 0));
 	h->stop_timeline = jiffies + timeout;
 	mod_delayed_work(system_percpu_wq, &h->stop_work, timeout);
 
@@ -868,6 +965,7 @@ static void haptics_clear_effect(struct qcom_haptics *h,
 	effect->play_rate = 0;
 	effect->vmax_mv = 0;
 	effect->length_ms = 0;
+	effect->fifo_clipped = false;
 }
 
 /*
@@ -963,15 +1061,11 @@ static int haptics_upload_effect(struct input_dev *dev,
 	if (id < 0 || id >= HAPTICS_MAX_EFFECTS)
 		return -EINVAL;
 
-	if (id == h->active_effect_id) {
-		dev_err(h->dev, "effect %d is under playing\n", id);
-		return -EBUSY;
-	}
-
 	priv = &h->effects[id];
 
 	switch (effect->type) {
 	case FF_CONSTANT:
+		haptics_stop_effect(h, id);
 		haptics_clear_effect(h, priv);
 		level = effect->u.constant.level <= 0 ? 0 : effect->u.constant.level;
 		priv->amplitude = (u8)mult_frac(level, 255, 0x7FFF);
@@ -986,6 +1080,7 @@ static int haptics_upload_effect(struct input_dev *dev,
 		 * it using DIRECT_PLAY mode which drives sinusoidal waveforms
 		 */
 		if (effect->u.periodic.waveform == FF_SINE) {
+			haptics_stop_effect(h, id);
 			haptics_clear_effect(h, priv);
 			level = effect->u.periodic.magnitude <= 0 ?
 				0 : effect->u.periodic.magnitude;
@@ -1034,6 +1129,7 @@ static int haptics_upload_effect(struct input_dev *dev,
 		for (int i = 0; i < data_len; i++)
 			fifo[i] = (s8)buf[CUSTOM_DATA_SAMPLE_START + i];
 
+		haptics_stop_effect(h, id);
 		haptics_clear_effect(h, priv);
 
 		scoped_guard(mutex, &h->fifo_lock) {
@@ -1051,8 +1147,10 @@ static int haptics_upload_effect(struct input_dev *dev,
 						 min(2 * h->vmax_mv, VMAX_MV_MAX));
 		length_us = haptics_fifo_length_us(h, priv->play_rate, data_len);
 		priv->length_ms = DIV_ROUND_UP_ULL(length_us, USEC_PER_MSEC);
-		if (effect->replay.length)
-			priv->length_ms = min_t(u64, priv->length_ms, effect->replay.length);
+		if (effect->replay.length && effect->replay.length < priv->length_ms) {
+			priv->length_ms = effect->replay.length;
+			priv->fifo_clipped = true;
+		}
 
 		priv->mode = HAPTICS_FIFO;
 
@@ -1085,10 +1183,7 @@ static int haptics_erase(struct input_dev *dev, int effect_id)
 
 	guard(mutex)(&h->play_lock);
 
-	haptics_queue_remove_effect(h, effect_id);
-
-	if (h->active_effect_id == effect_id)
-		haptics_stop(h, false);
+	haptics_stop_effect(h, effect_id);
 
 	haptics_clear_effect(h, priv);
 	priv->mode = HAPTICS_MODE_NONE;
@@ -1224,6 +1319,10 @@ static int qcom_haptics_probe(struct platform_device *pdev)
 		return ret;
 
 	ret = haptics_configure_autores(h);
+	if (ret)
+		return ret;
+
+	ret = haptics_configure_drive_and_brake(h);
 	if (ret)
 		return ret;
 
