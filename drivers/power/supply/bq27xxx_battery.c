@@ -1912,14 +1912,37 @@ static int bq27xxx_battery_current_and_status(
 		val_curr->intval = curr;
 
 	if (val_status) {
-		if (bq27xxx_battery_is_full(di, flags))
+		if (bq27xxx_battery_is_full(di, flags)) {
 			val_status->intval = POWER_SUPPLY_STATUS_FULL;
-		else if (curr > 0)
+		} else if (di->opts & BQ27Z561_O_BITS) {
+			int supplied = di->bat ?
+				power_supply_am_i_supplied(di->bat) : -ENODEV;
+
+			/*
+			 * Report DISCHARGING immediately when unplugged or
+			 * when load draw exceeds charger input (curr < 0).
+			 * Only report CHARGING while supplied and net current
+			 * is non-negative (respecting DIS_CH when curr == 0).
+			 */
+			if (supplied == 0 || curr < 0)
+				val_status->intval = POWER_SUPPLY_STATUS_DISCHARGING;
+			else if (curr > 0)
+				val_status->intval = POWER_SUPPLY_STATUS_CHARGING;
+			else if (flags & BQ27Z561_FLAG_DIS_CH)
+				val_status->intval = (supplied > 0) ?
+					POWER_SUPPLY_STATUS_NOT_CHARGING :
+					POWER_SUPPLY_STATUS_DISCHARGING;
+			else if (supplied > 0)
+				val_status->intval = POWER_SUPPLY_STATUS_CHARGING;
+			else
+				val_status->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
+		} else if (curr > 0) {
 			val_status->intval = POWER_SUPPLY_STATUS_CHARGING;
-		else if (curr < 0)
+		} else if (curr < 0) {
 			val_status->intval = POWER_SUPPLY_STATUS_DISCHARGING;
-		else
+		} else {
 			val_status->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
+		}
 	}
 
 	return 0;
@@ -2233,8 +2256,12 @@ static void bq27xxx_external_power_changed(struct power_supply *psy)
 {
 	struct bq27xxx_device_info *di = power_supply_get_drvdata(psy);
 
-	/* After charger plug in/out wait 0.5s for things to stabilize */
-	mod_delayed_work(system_percpu_wq, &di->work, HZ / 2);
+	/*
+	 * Refresh quickly on BQ27Z561 after charger plug in/out so userspace
+	 * updates promptly; keep the upstream 0.5s settle delay elsewhere.
+	 */
+	mod_delayed_work(system_percpu_wq, &di->work,
+			 (di->opts & BQ27Z561_O_BITS) ? HZ / 5 : HZ / 2);
 }
 
 int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
