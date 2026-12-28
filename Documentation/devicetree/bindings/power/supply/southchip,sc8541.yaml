@@ -1,0 +1,69 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/power/supply/southchip,sc8541.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Southchip SC8541 2:1 switched-capacitor charge pump
+
+maintainers:
+  - Akenari <72849881+Akenari011@users.noreply.github.com>
+
+description:
+  The Southchip SC8541 is a 2:1 switched-capacitor direct charge pump with
+  integrated OVP gate control and ADC telemetry. Two instances may be wired
+  in parallel as master and slave pumps for higher USB PD PPS fast-charge
+  power.
+
+properties:
+  compatible:
+    const: southchip,sc8541
+
+  reg:
+    maxItems: 1
+
+  southchip,slave-mode:
+    type: boolean
+    description:
+      Mark this instance as the secondary (slave) pump controlled in parallel
+      by the master SC8541 pump.
+
+  southchip,target-ibus-microamp:
+    description:
+      Target combined input current limit for the 2:1 PPS fast-charge loop,
+      in microamps.
+    minimum: 1500000
+    maximum: 6200000
+    default: 6200000
+
+  southchip,disable-dual-pump:
+    type: boolean
+    description:
+      Keep direct charging in single-pump mode even when a slave SC8541
+      instance is present.
+
+required:
+  - compatible
+  - reg
+
+additionalProperties: false
+
+examples:
+  - |
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        charge-pump@6a {
+            compatible = "southchip,sc8541";
+            reg = <0x6a>;
+            southchip,target-ibus-microamp = <6200000>;
+        };
+
+        charge-pump@6c {
+            compatible = "southchip,sc8541";
+            reg = <0x6c>;
+            southchip,slave-mode;
+        };
+    };
+...
