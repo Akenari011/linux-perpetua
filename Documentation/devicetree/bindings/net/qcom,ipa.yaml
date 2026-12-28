@@ -65,6 +65,7 @@ properties:
               - qcom,eliza-ipa
               - qcom,kaanapali-ipa
               - qcom,sm8650-ipa
+              - qcom,sm8750-ipa
           - const: qcom,sm8550-ipa
 
   reg:
