@@ -821,6 +821,12 @@ void msm_mdss_takeover(struct device *dev)
 		return;
 
 	dev_dbg(msm_mdss->dev, "takeover: MDSS core reset (assert 20ms, deassert 20ms)\n");
+	/*
+	 * Drain any asynchronous runtime suspend queued by dpu_kms_take_over()
+	 * before asserting the core reset so BCR never races with clock/bus
+	 * teardown.
+	 */
+	pm_runtime_barrier(msm_mdss->dev);
 	reset_control_assert(msm_mdss->takeover_reset);
 	/* As msm_mdss_reset(): held about a frame. */
 	msleep(20);
@@ -832,7 +838,16 @@ void msm_mdss_takeover(struct device *dev)
 	msleep(20);
 	msm_mdss->takeover_reset = NULL;
 
-	msm_mdss_setup_ubwc(msm_mdss);
+	/*
+	 * Only reprogram UBWC here if MDSS is currently active and clocked.
+	 * When takeover follows dpu_kms_take_over()'s pm_runtime_put(), MDSS is
+	 * suspended with its AHB clock gated; touching MMIO would risk an SError,
+	 * and msm_mdss_enable() will program UBWC on the next runtime resume.
+	 */
+	if (pm_runtime_get_if_active(msm_mdss->dev) > 0) {
+		msm_mdss_setup_ubwc(msm_mdss);
+		pm_runtime_put(msm_mdss->dev);
+	}
 }
 
 /*
