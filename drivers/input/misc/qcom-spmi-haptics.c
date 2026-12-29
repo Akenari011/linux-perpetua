@@ -92,6 +92,8 @@
 #define  MMAP_PAT_REGS			4
 
 #define FIFO_INIT_FILL			320
+#define FIFO_INIT_FILL_HAP530		1024
+#define FIFO_STOP_MARGIN_MS		15
 
 #define HAPTICS_AUTOSUSPEND_MS		1000
 
@@ -141,6 +143,7 @@ enum qcom_haptics_play_rate {
  * @play_rate:	FIFO mode play rate
  * @fifo_data:	8-bit data samples consumed in FIFO mode
  * @data_len:	length of the FIFO data samples
+ * @fifo_clipped: true if FF_CUSTOM length was capped by replay.length
  */
 struct qcom_haptics_effect {
 	enum qcom_haptics_mode mode;
@@ -152,6 +155,7 @@ struct qcom_haptics_effect {
 	enum qcom_haptics_play_rate play_rate;
 	s8 *fifo_data;
 	u32 data_len;
+	bool fifo_clipped;
 };
 
 /**
@@ -172,6 +176,7 @@ struct haptics_play_req {
  * @fifo_mem_step:     bytes per unit of MMAP_FIFO length, or 0 for fixed FIFO
  * @fifo_thresh_step:  bytes per unit of the FIFO empty threshold
  * @fifo_empty_thresh: FIFO empty refill threshold in bytes
+ * @fifo_init_fill:    maximum initial FIFO preload in bytes
  * @fault_clr:         all the bits of FAULT_CLR
  * @pat_mmap:          the PATx_MEM partitions are set in MMAP_PAT1..4
  * @has_ramp_dn_cfg2:  RAMP_DN_CFG2 register is present
@@ -182,6 +187,7 @@ struct qcom_haptics_hw {
 	u32 fifo_mem_step;
 	u32 fifo_thresh_step;
 	u32 fifo_empty_thresh;
+	u32 fifo_init_fill;
 	u8 fault_clr;
 	bool pat_mmap;
 	bool has_ramp_dn_cfg2;
@@ -193,6 +199,7 @@ static const struct qcom_haptics_hw hap520_hv = {
 	.mem_bytes		= 640,
 	.fifo_thresh_step	= 40,
 	.fifo_empty_thresh	= 280,
+	.fifo_init_fill		= FIFO_INIT_FILL,
 	.fault_clr		= FAULT_CLR_HAP525,
 };
 
@@ -202,6 +209,7 @@ static const struct qcom_haptics_hw hap525_hv = {
 	.fifo_mem_step		= 128,
 	.fifo_thresh_step	= 32,
 	.fifo_empty_thresh	= 256,
+	.fifo_init_fill		= FIFO_INIT_FILL,
 	.fault_clr		= FAULT_CLR_HAP525,
 	.pat_mmap		= true,
 	.has_ramp_dn_cfg2	= true,
@@ -214,6 +222,7 @@ static const struct qcom_haptics_hw hap530_hv = {
 	.fifo_mem_step		= 64,
 	.fifo_thresh_step	= 64,
 	.fifo_empty_thresh	= 256,
+	.fifo_init_fill		= FIFO_INIT_FILL_HAP530,
 	.fault_clr		= FAULT_CLR_HAP530,
 	.has_ramp_dn_cfg2	= true,
 	.has_mem_flush		= true,
@@ -610,7 +619,7 @@ static int haptics_start_fifo(struct qcom_haptics *h, int effect_id)
 	guard(mutex)(&h->fifo_lock);
 
 	/* Write the initial chunk and initialise streaming state */
-	init_len = min_t(u32, eff->data_len, FIFO_INIT_FILL);
+	init_len = min3(eff->data_len, h->hw->fifo_init_fill, h->fifo_len);
 	err = haptics_write_fifo_chunk(h, eff->fifo_data, init_len);
 	if (err)
 		return err;
@@ -748,6 +757,15 @@ static void haptics_stop(struct qcom_haptics *h, bool put_noidle)
 	}
 }
 
+static void haptics_stop_effect(struct qcom_haptics *h, int effect_id)
+{
+	lockdep_assert_held(&h->play_lock);
+
+	haptics_queue_remove_effect(h, effect_id);
+	if (h->active_effect_id == effect_id)
+		haptics_stop(h, false);
+}
+
 /*
  * haptics_start: start to play an effect
  * @h:	haptics device
@@ -807,7 +825,14 @@ static int haptics_start(struct qcom_haptics *h, int effect_id)
 	h->active_effect_id = effect_id;
 	h->active_mode = eff->mode;
 
-	timeout = msecs_to_jiffies(eff->length_ms);
+	/*
+	 * Hardware stops FIFO playback automatically after draining the buffer.
+	 * Add slack so jiffies granularity does not cut off the trailing tail,
+	 * unless userspace explicitly capped playback with replay.length.
+	 */
+	timeout = msecs_to_jiffies(eff->length_ms +
+				   (eff->mode == HAPTICS_FIFO && !eff->fifo_clipped ?
+				    FIFO_STOP_MARGIN_MS : 0));
 	h->stop_timeline = jiffies + timeout;
 	mod_delayed_work(system_percpu_wq, &h->stop_work, timeout);
 
@@ -868,6 +893,7 @@ static void haptics_clear_effect(struct qcom_haptics *h,
 	effect->play_rate = 0;
 	effect->vmax_mv = 0;
 	effect->length_ms = 0;
+	effect->fifo_clipped = false;
 }
 
 /*
@@ -963,15 +989,11 @@ static int haptics_upload_effect(struct input_dev *dev,
 	if (id < 0 || id >= HAPTICS_MAX_EFFECTS)
 		return -EINVAL;
 
-	if (id == h->active_effect_id) {
-		dev_err(h->dev, "effect %d is under playing\n", id);
-		return -EBUSY;
-	}
-
 	priv = &h->effects[id];
 
 	switch (effect->type) {
 	case FF_CONSTANT:
+		haptics_stop_effect(h, id);
 		haptics_clear_effect(h, priv);
 		level = effect->u.constant.level <= 0 ? 0 : effect->u.constant.level;
 		priv->amplitude = (u8)mult_frac(level, 255, 0x7FFF);
@@ -986,6 +1008,7 @@ static int haptics_upload_effect(struct input_dev *dev,
 		 * it using DIRECT_PLAY mode which drives sinusoidal waveforms
 		 */
 		if (effect->u.periodic.waveform == FF_SINE) {
+			haptics_stop_effect(h, id);
 			haptics_clear_effect(h, priv);
 			level = effect->u.periodic.magnitude <= 0 ?
 				0 : effect->u.periodic.magnitude;
@@ -1034,6 +1057,7 @@ static int haptics_upload_effect(struct input_dev *dev,
 		for (int i = 0; i < data_len; i++)
 			fifo[i] = (s8)buf[CUSTOM_DATA_SAMPLE_START + i];
 
+		haptics_stop_effect(h, id);
 		haptics_clear_effect(h, priv);
 
 		scoped_guard(mutex, &h->fifo_lock) {
@@ -1051,8 +1075,10 @@ static int haptics_upload_effect(struct input_dev *dev,
 						 min(2 * h->vmax_mv, VMAX_MV_MAX));
 		length_us = haptics_fifo_length_us(h, priv->play_rate, data_len);
 		priv->length_ms = DIV_ROUND_UP_ULL(length_us, USEC_PER_MSEC);
-		if (effect->replay.length)
-			priv->length_ms = min_t(u64, priv->length_ms, effect->replay.length);
+		if (effect->replay.length && effect->replay.length < priv->length_ms) {
+			priv->length_ms = effect->replay.length;
+			priv->fifo_clipped = true;
+		}
 
 		priv->mode = HAPTICS_FIFO;
 
@@ -1085,10 +1111,7 @@ static int haptics_erase(struct input_dev *dev, int effect_id)
 
 	guard(mutex)(&h->play_lock);
 
-	haptics_queue_remove_effect(h, effect_id);
-
-	if (h->active_effect_id == effect_id)
-		haptics_stop(h, false);
+	haptics_stop_effect(h, effect_id);
 
 	haptics_clear_effect(h, priv);
 	priv->mode = HAPTICS_MODE_NONE;
