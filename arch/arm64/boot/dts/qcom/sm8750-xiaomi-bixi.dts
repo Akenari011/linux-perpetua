@@ -124,8 +124,16 @@
 		regulator-boot-on;
 	};
 
+	bixi_battery: battery {
+		compatible = "simple-battery";
+		voltage-min-design-microvolt = <3300000>;
+		voltage-max-design-microvolt = <4550000>;
+		constant-charge-voltage-max-microvolt = <4550000>;
+	};
+
 	pmic_glink: pmic-glink {
-		compatible = "qcom,sm8750-pmic-glink",
+		compatible = "xiaomi,sm8750-pmic-glink",
+			     "qcom,sm8750-pmic-glink",
 			     "qcom,sm8550-pmic-glink",
 			     "qcom,pmic-glink";
 		#address-cells = <1>;
@@ -834,9 +842,47 @@
 &i2c6 {
 	status = "okay";
 
+	sc7601_loadsw: load-switch@53 {
+		compatible = "southchip,sc7601";
+		reg = <0x53>;
+		southchip,ibat-limit-microamp = <2950000>;
+	};
+
 	fuel_gauge_slave: fuel-gauge@55 {
 		compatible = "ti,bq27z561";
 		reg = <0x55>;
+	};
+};
+
+&i2c11 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	sc96281_wls: wireless-charger@33 {
+		compatible = "southchip,sc96281";
+		reg = <0x33>;
+		southchip,ovpgate-pump = <&sc8541_master>;
+	};
+
+	sc8541_master: charge-pump@6a {
+		compatible = "southchip,sc8541";
+		reg = <0x6a>;
+		monitored-battery = <&bixi_battery>;
+		southchip,vbat-ovp-microvolt = <4750000>;
+		southchip,vbus-ovp-microvolt = <13000000>;
+		southchip,ibus-ocp-microamp = <4000000>;
+		southchip,vusb-ovp-microvolt = <14000000>;
+		southchip,target-ibus-microamp = <6100000>;
+		southchip,charge-timeout-sec = <10800>;
+		southchip,step-charge-microvolt = <4200000 4350000 4450000>;
+		southchip,step-charge-microamp = <6100000 4500000 3000000>;
+	};
+
+	sc8541_slave: charge-pump@6c {
+		compatible = "southchip,sc8541";
+		reg = <0x6c>;
+		southchip,slave-mode;
+		southchip,vbat-ovp-microvolt = <4750000>;
 	};
 };
 
