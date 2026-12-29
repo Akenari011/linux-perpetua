@@ -219,6 +219,21 @@ struct msm_dsi_host {
 	/* xfer_prepare() holds a link clock and pm_runtime reference. */
 	bool xfer_clk_held;
 	bool cmd_dma_link_reset;
+	struct {
+		u32 seq;
+		u16 len;
+		u8 cpu;
+		u8 type;
+		u8 d0;
+		u8 d1;
+		u32 intr_after;
+		u64 start_us;
+		u32 dur_us;
+	} cmd_hist[8];
+	u32 cmd_seq;
+	u8 last_type;
+	u8 last_d0;
+	u8 last_d1;
 
 	bool registered;
 	bool power_on;
@@ -1731,6 +1746,9 @@ static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
 	bool triggered, poll;
 	u32 intr, status0;
 	unsigned long flags;
+	u64 start_us = ktime_get_mono_fast_ns() / 1000;
+	u32 seq = ++msm_host->cmd_seq;
+	unsigned int slot = seq & 7;
 	int ret;
 
 	ret = cfg_hnd->ops->dma_base_get(msm_host, &dma_base);
@@ -1792,6 +1810,15 @@ static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
 		else
 			ret = len;
 	}
+	msm_host->cmd_hist[slot].seq = seq;
+	msm_host->cmd_hist[slot].len = len;
+	msm_host->cmd_hist[slot].cpu = raw_smp_processor_id();
+	msm_host->cmd_hist[slot].type = msm_host->last_type;
+	msm_host->cmd_hist[slot].d0 = msm_host->last_d0;
+	msm_host->cmd_hist[slot].d1 = msm_host->last_d1;
+	msm_host->cmd_hist[slot].start_us = start_us;
+	msm_host->cmd_hist[slot].dur_us = (u32)(ktime_get_mono_fast_ns() / 1000 - start_us);
+	msm_host->cmd_hist[slot].intr_after = dsi_read(msm_host, REG_DSI_INTR_CTRL);
 	if (ret != -ETIMEDOUT)
 		return ret;
 
@@ -1858,6 +1885,41 @@ static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
 			dsi_read(msm_host, REG_DSI_TIMEOUT_STATUS),
 			dsi_read(msm_host, REG_DSI_DLN0_PHY_ERR),
 			dsi_read(msm_host, REG_DSI_ACK_ERR_STATUS));
+		{
+			struct iommu_domain *dom = msm_host->pdev->dev.parent ?
+				iommu_get_domain_for_dev(msm_host->pdev->dev.parent) : NULL;
+			phys_addr_t tx_phys = dom ? iommu_iova_to_phys(dom, dma_base) : 0;
+			u8 *vbuf = cfg_hnd->ops->tx_buf_get(msm_host);
+			int k, n_hist = min_t(u32, seq, 6);
+
+			if (!IS_ERR_OR_NULL(vbuf)) {
+				dev_err(&msm_host->pdev->dev,
+					"bixi xray dsi%d tx: iova=0x%llx phys=%pa len=%d buf=%*ph\n",
+					msm_host->id, (unsigned long long)dma_base, &tx_phys, len,
+					min(len, 16), vbuf);
+				if (cfg_hnd->ops->tx_buf_put)
+					cfg_hnd->ops->tx_buf_put(msm_host);
+			} else {
+				dev_err(&msm_host->pdev->dev,
+					"bixi xray dsi%d tx: iova=0x%llx phys=%pa len=%d\n",
+					msm_host->id, (unsigned long long)dma_base, &tx_phys, len);
+			}
+			for (k = n_hist - 1; k >= 0; k--) {
+				u32 hidx = (seq - k) & 7;
+				dev_err(&msm_host->pdev->dev,
+					"  dsi%d hist seq=#%u cpu=%u start=%lluus dur=%uus len=%u type=0x%02x d=%02x %02x intr=0x%08x\n",
+					msm_host->id,
+					msm_host->cmd_hist[hidx].seq,
+					msm_host->cmd_hist[hidx].cpu,
+					msm_host->cmd_hist[hidx].start_us,
+					msm_host->cmd_hist[hidx].dur_us,
+					msm_host->cmd_hist[hidx].len,
+					msm_host->cmd_hist[hidx].type,
+					msm_host->cmd_hist[hidx].d0,
+					msm_host->cmd_hist[hidx].d1,
+					msm_host->cmd_hist[hidx].intr_after);
+			}
+		}
 		msm_mdss_dump_diag(&msm_host->pdev->dev);
 	}
 
@@ -1963,6 +2025,9 @@ static int dsi_cmds2buf_tx(struct msm_dsi_host *msm_host,
 		return -EINVAL;
 	}
 
+	msm_host->last_type = msg->type;
+	msm_host->last_d0 = (msg->tx_buf && msg->tx_len > 0) ? ((const u8 *)msg->tx_buf)[0] : 0;
+	msm_host->last_d1 = (msg->tx_buf && msg->tx_len > 1) ? ((const u8 *)msg->tx_buf)[1] : 0;
 	ret = dsi_cmd_dma_tx(msm_host, len);
 	if (ret < 0) {
 		pr_err("%s: cmd dma tx failed, type=0x%x, data0=0x%x, len=%d, ret=%d\n",

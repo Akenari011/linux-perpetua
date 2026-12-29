@@ -697,8 +697,15 @@ static int gpi_send_cmd(struct gpii *gpii, struct gchan *gchan,
 	timeout = wait_for_completion_timeout(&gpii->cmd_completion,
 					      msecs_to_jiffies(CMD_TIMEOUT_MS));
 	if (!timeout) {
+		static atomic_t gpi_smmu_dumped = ATOMIC_INIT(0);
+
 		dev_err(gpii->gpi_dev->dev, "cmd: %s completion timeout:%u\n",
 			TO_GPI_CMD_STR(gpi_cmd), chid);
+		if (atomic_inc_return(&gpi_smmu_dumped) <= 2) {
+			extern void arm_smmu_dump_bixi_diag(struct device *client_dev, const char *tag);
+
+			arm_smmu_dump_bixi_diag(gpii->gpi_dev->dev, "gpi_timeout");
+		}
 		return -EIO;
 	}
 

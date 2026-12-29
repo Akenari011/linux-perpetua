@@ -503,6 +503,71 @@ static irqreturn_t arm_smmu_context_fault(int irq, void *dev)
 	return IRQ_HANDLED;
 }
 
+void arm_smmu_dump_bixi_diag(struct device *client_dev, const char *tag);
+
+void arm_smmu_dump_bixi_diag(struct device *client_dev, const char *tag)
+{
+	struct arm_smmu_master_cfg *cfg;
+	struct arm_smmu_device *smmu;
+	u32 scr0, gfsr, gfsynr0, gfsynr1, gfsynr2;
+	int i;
+
+	if (!client_dev)
+		return;
+	cfg = dev_iommu_priv_get(client_dev);
+	if (!cfg || !cfg->smmu)
+		return;
+	smmu = cfg->smmu;
+	if (arm_smmu_rpm_get(smmu) < 0)
+		return;
+
+	scr0 = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_sCR0);
+	gfsr = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_sGFSR);
+	gfsynr0 = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_sGFSYNR0);
+	gfsynr1 = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_sGFSYNR1);
+	gfsynr2 = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_sGFSYNR2);
+	dev_err(smmu->dev,
+		"bixi smmu diag [%s]: sCR0=0x%08x sGFSR=0x%08x sGFSYNR0=0x%08x sGFSYNR1=0x%08x sGFSYNR2=0x%08x\n",
+		tag ? tag : "?", scr0, gfsr, gfsynr0, gfsynr1, gfsynr2);
+
+	for (i = 0; i < smmu->num_mapping_groups; i++) {
+		u32 smr = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_SMR(i));
+		u16 id, mask;
+		u32 s2cr, type, cbndx;
+
+		if (!(smr & ARM_SMMU_SMR_VALID))
+			continue;
+		id = FIELD_GET(ARM_SMMU_SMR_ID, smr);
+		mask = FIELD_GET(ARM_SMMU_SMR_MASK, smr) & 0x7fff;
+		if (id != 0x800 && id != 0x802 && id != 0x436 && id != 0x423 && id != 0x0b6 && id != 0x0a3 && id != 0x060 &&
+		    !((0x800 & ~mask) == (id & ~mask)))
+			continue;
+
+		s2cr = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_S2CR(i));
+		type = FIELD_GET(ARM_SMMU_S2CR_TYPE, s2cr);
+		cbndx = FIELD_GET(ARM_SMMU_S2CR_CBNDX, s2cr);
+		if (type == S2CR_TYPE_TRANS && cbndx < smmu->num_context_banks) {
+			u32 sctlr = arm_smmu_cb_read(smmu, cbndx, ARM_SMMU_CB_SCTLR);
+			u32 actlr = arm_smmu_cb_read(smmu, cbndx, ARM_SMMU_CB_ACTLR);
+			u64 ttbr0 = arm_smmu_cb_readq(smmu, cbndx, ARM_SMMU_CB_TTBR0);
+			u32 fsr = arm_smmu_cb_read(smmu, cbndx, ARM_SMMU_CB_FSR);
+			u64 far = arm_smmu_cb_readq(smmu, cbndx, ARM_SMMU_CB_FAR);
+			u32 fsynr0 = arm_smmu_cb_read(smmu, cbndx, ARM_SMMU_CB_FSYNR0);
+
+			dev_err(smmu->dev,
+				"  SMR[%d]=0x%08x (id=0x%03x mask=0x%03x) S2CR=0x%08x (TRANS cb=%u): SCTLR=0x%08x ACTLR=0x%08x TTBR0=0x%016llx FSR=0x%08x FAR=0x%016llx FSYNR0=0x%08x\n",
+				i, smr, id, mask, s2cr, cbndx, sctlr, actlr, ttbr0, fsr, far, fsynr0);
+		} else {
+			dev_err(smmu->dev,
+				"  SMR[%d]=0x%08x (id=0x%03x mask=0x%03x) S2CR=0x%08x (type=%u cb=%u)\n",
+				i, smr, id, mask, s2cr, type, cbndx);
+		}
+	}
+
+	arm_smmu_rpm_put(smmu);
+}
+EXPORT_SYMBOL_GPL(arm_smmu_dump_bixi_diag);
+
 static irqreturn_t arm_smmu_global_fault(int irq, void *dev)
 {
 	u32 gfsr, gfsynr0, gfsynr1, gfsynr2;

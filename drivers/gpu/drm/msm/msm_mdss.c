@@ -892,12 +892,56 @@ void msm_mdss_dump_diag(struct device *dev)
 	}
 
 	if (rpm_active && pds_on) {
+		static atomic_t xray_cnt = ATOMIC_INIT(0);
 		u32 intr = readl_relaxed(msm_mdss->mmio + REG_MDSS_HW_INTR_STATUS);
 		u32 ubwc = readl_relaxed(msm_mdss->mmio + REG_MDSS_UBWC_STATIC);
 
 		dev_err(msm_mdss->dev,
 			"mdss diag: rpm=%d pd0_on=%d pd1_on=%d intr=0x%08x ubwc_static=0x%08x\n",
 			rpm_active, pd0, pd1, intr, ubwc);
+
+		if (atomic_inc_return(&xray_cnt) <= 3 &&
+		    of_device_is_compatible(msm_mdss->dev->of_node, "qcom,sm8750-mdss")) {
+			void __iomem *gcc_base = ioremap(0x00100000, 0x30000);
+			void __iomem *dispcc_base = ioremap(0x0af00000, 0x10000);
+			void __iomem *vbif_base = ioremap(0x0aeb0000, 0x1000);
+			extern void arm_smmu_dump_bixi_diag(struct device *client_dev, const char *tag);
+
+			if (gcc_base) {
+				dev_err(msm_mdss->dev,
+					"bixi xray gcc: DISP_HF_AXI_CBCR=0x%08x\n",
+					readl_relaxed(gcc_base + 0x27008));
+				iounmap(gcc_base);
+			}
+			if (dispcc_base) {
+				dev_err(msm_mdss->dev,
+					"bixi xray dispcc: MDP_CBCR=0x%08x MDP_CMD_RCGR=0x%08x MDP_CFG_RCGR=0x%08x AHB_CBCR=0x%08x AHB_CMD_RCGR=0x%08x GDSC=0x%08x INT2_GDSC=0x%08x MISC_CMD=0x%08x\n",
+					readl_relaxed(dispcc_base + 0x8010),
+					readl_relaxed(dispcc_base + 0x8150),
+					readl_relaxed(dispcc_base + 0x8154),
+					readl_relaxed(dispcc_base + 0x80b0),
+					readl_relaxed(dispcc_base + 0x8360),
+					readl_relaxed(dispcc_base + 0x9000),
+					readl_relaxed(dispcc_base + 0xb000),
+					readl_relaxed(dispcc_base + 0xf000));
+				iounmap(dispcc_base);
+			}
+			if (vbif_base) {
+				dev_err(msm_mdss->dev,
+					"bixi xray vbif: VER=0x%08x CLK_FRC0=0x%08x CLK_FRC1=0x%08x AMEM0=0x%08x AMEM1=0x%08x XIN_PND_ERR=0x%08x XIN_SRC_ERR=0x%08x XIN_HALT0=0x%08x XIN_HALT1=0x%08x\n",
+					readl_relaxed(vbif_base + 0x0000),
+					readl_relaxed(vbif_base + 0x0008),
+					readl_relaxed(vbif_base + 0x000c),
+					readl_relaxed(vbif_base + 0x0160),
+					readl_relaxed(vbif_base + 0x0164),
+					readl_relaxed(vbif_base + 0x0190),
+					readl_relaxed(vbif_base + 0x0194),
+					readl_relaxed(vbif_base + 0x0200),
+					readl_relaxed(vbif_base + 0x0204));
+				iounmap(vbif_base);
+			}
+			arm_smmu_dump_bixi_diag(msm_mdss->dev, "mdss_timeout");
+		}
 	} else {
 		dev_err(msm_mdss->dev,
 			"mdss diag: rpm=%d pd0_on=%d pd1_on=%d (mmio skipped)\n",
